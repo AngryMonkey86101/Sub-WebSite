@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { LIMITS } from './config.js';
 
 // Хранилище портала. Персональных данных нет: участник — это случайный код, устройство —
 // платформа из списка и номер. Токены — только хэши, ключи VPN — зашифрованы.
@@ -27,6 +28,24 @@ const SCHEMA = `
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS access_tokens_member ON access_tokens(member_id);
+  CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    link_hash TEXT REFERENCES access_tokens(token_hash) ON DELETE CASCADE,
+    via TEXT NOT NULL CHECK (via IN ('browser', 'tg')),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    admin_confirmed_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS sessions_member ON sessions(member_id, via);
+  CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
+  CREATE TABLE IF NOT EXISTS admin_confirmations (
+    scope TEXT PRIMARY KEY,
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0
+  );
   CREATE TABLE IF NOT EXISTS devices (
     id INTEGER PRIMARY KEY,
     member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -192,6 +211,8 @@ const ADDED_COLUMNS = [
   ['members', 'traffic_exempt', 'TEXT'],
   // откуда вход: NULL — личная ссылка (браузер), tg — мини-приложение Telegram (miniApp.js)
   ['access_tokens', 'via', 'TEXT'],
+  ['access_tokens', 'expires_at', 'INTEGER'],
+  ['access_tokens', 'shortcut_hash', 'TEXT'],
   // заказ-продление: какие места продлить (номера мест через запятую); NULL — новые места
   ['orders', 'renew', 'TEXT'],
   ['orders', 'term_slots_recorded', 'INTEGER NOT NULL DEFAULT 0'],
@@ -217,6 +238,12 @@ function openDatabase(path) {
     if (!exists) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
   if (!hadSlots) transaction(db, () => migrateToSlots(db, Date.now()));
+  db.prepare(`UPDATE access_tokens SET expires_at = ? + CASE
+      WHEN via = 'tg' THEN 0
+      WHEN member_id IN (SELECT id FROM members WHERE role = 'admin') THEN ?
+      ELSE ? END
+    WHERE expires_at IS NULL`).run(Date.now(), LIMITS.legacyAdminLinkTtl, LIMITS.personalLinkTtl);
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS access_tokens_shortcut ON access_tokens(shortcut_hash) WHERE shortcut_hash IS NOT NULL');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS members_chat ON members(telegram_chat) WHERE telegram_chat IS NOT NULL');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS members_ref ON members(ref_code) WHERE ref_code IS NOT NULL');
   db.exec('CREATE INDEX IF NOT EXISTS orders_reward ON orders(reward_id) WHERE reward_id IS NOT NULL');

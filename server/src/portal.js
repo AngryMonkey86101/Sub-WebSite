@@ -3,6 +3,7 @@ import { sha256, newToken, newMemberCode, encryptSecret, decryptSecret } from '.
 import { hostOfKey, isIpAddress, clientOfKey, withName } from './vpnKey.js';
 import { wgAllowed, setPeerAllowed } from './amnezia.js';
 import { vpnChanges } from './vpnSnapshot.js';
+import { createSessions } from './sessions.js';
 import { LIMITS, PROTOCOLS, PLATFORMS, BRAND } from './config.js';
 
 // Логика портала без HTTP: её используют и сайт, и команды CLI.
@@ -21,6 +22,7 @@ const UNAVAILABLE = 'Сервер VPN сейчас не отвечает. Поп
 
 function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
   const changes = vpnChanges(db);
+  const sessions = createSessions({ db, config, now });
   const q = {
     memberById: db.prepare('SELECT * FROM members WHERE id = ?'),
     memberByCode: db.prepare('SELECT * FROM members WHERE code = ?'),
@@ -38,12 +40,6 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
     deleteInvitesOf: db.prepare('DELETE FROM invites WHERE member_id = ?'),
     deleteExpiredInvites: db.prepare('DELETE FROM invites WHERE expires_at <= ?'),
 
-    insertToken: db.prepare('INSERT INTO access_tokens (token_hash, member_id, created_at) VALUES (?, ?, ?)'),
-    insertTokenVia: db.prepare('INSERT INTO access_tokens (token_hash, member_id, created_at, via) VALUES (?, ?, ?, ?)'),
-    deleteTokensVia: db.prepare('DELETE FROM access_tokens WHERE member_id = ? AND via = ?'),
-    tokenByHash: db.prepare('SELECT * FROM access_tokens WHERE token_hash = ?'),
-    countTokensOf: db.prepare('SELECT COUNT(*) AS n FROM access_tokens WHERE member_id = ?'),
-    deleteTokensOf: db.prepare('DELETE FROM access_tokens WHERE member_id = ?'),
 
     deviceById: db.prepare('SELECT * FROM devices WHERE id = ?'),
     // у ключа покупателя — его место: slot_until — до когда оплачен (у семьи и админа NULL)
@@ -121,7 +117,7 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
     return transaction(db, () => {
       const member = requireMember(memberId);
       q.deleteInvitesOf.run(member.id);
-      q.deleteTokensOf.run(member.id);
+      sessions.clear(member.id);
       log('relink', member.code);
       return { member, inviteToken: issueInvite(member.id) };
     });
@@ -141,27 +137,19 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
         throw new PortalError(410, 'Приглашение недействительно или истекло. Попросите новое.');
       }
       q.deleteInvitesOf.run(invite.member_id);
-      q.deleteTokensOf.run(invite.member_id);
       const member = q.memberById.get(invite.member_id);
       if (member.status === 'invited') q.setMemberStatus.run('active', member.id);
-      const accessToken = newToken();
-      q.insertToken.run(sha256(accessToken), member.id, now());
+      sessions.clear(member.id);
+      const { linkToken, linkHash, expiresAt: linkExpiresAt } = sessions.createLink(member);
+      const session = sessions.create(member, { linkHash, adminConfirmedAt: member.role === 'admin' ? now() : null });
       log('invite_activated', member.code);
-      return { member: q.memberById.get(member.id), accessToken };
+      return { member: q.memberById.get(member.id), ...session, linkToken, linkExpiresAt };
     });
     notify(`🔑 ${result.member.code}: приглашение открыто`);
     return result;
   }
 
   const memberByCode = (code) => (typeof code === 'string' ? q.memberByCode.get(code.trim().toUpperCase()) ?? null : null);
-
-  function memberByToken(token) {
-    if (typeof token !== 'string' || !token || token.length > 100) return null;
-    const row = q.tokenByHash.get(sha256(token));
-    const member = row ? q.memberById.get(row.member_id) : null;
-    // sessionVia: 'tg' — вход из мини-приложения Telegram, null — по личной ссылке
-    return member ? { ...member, sessionVia: row.via ?? null } : null;
-  }
 
   // Вход из мини-приложения Telegram: чат уже проверен по подписи (miniApp.js). Покупатель
   // получает свой вход «tg» рядом с личной ссылкой: ссылка в браузере продолжает работать,
@@ -175,22 +163,27 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
         q.setMemberStatus.run('active', member.id);
         log('invite_activated', member.code, 'мини-приложение Telegram');
       }
-      q.deleteTokensVia.run(member.id, 'tg');
-      const accessToken = newToken();
-      q.insertTokenVia.run(sha256(accessToken), member.id, now(), 'tg');
-      return { member: q.memberById.get(member.id), accessToken };
+      sessions.revokeTelegram(member.id);
+      return { member: q.memberById.get(member.id), ...sessions.create(member, { via: 'tg' }) };
     });
   }
 
   // Новая личная ссылка по просьбе самого участника (старую кто-то мог увидеть)
-  function rotateAccessToken(memberId) {
+  function rotatePersonalLink(token) {
     return transaction(db, () => {
-      const member = requireMember(memberId);
-      q.deleteTokensOf.run(member.id);
-      const accessToken = newToken();
-      q.insertToken.run(sha256(accessToken), member.id, now());
+      const member = sessions.find(token);
+      if (!member) throw new PortalError(401, 'Сессия истекла. Войдите по личной ссылке.');
+      q.deleteInvitesOf.run(member.id);
+      sessions.clear(member.id);
+      const { linkToken, linkHash, expiresAt: linkExpiresAt } = sessions.createLink(member);
+      const session = sessions.create(member, {
+        via: member.sessionVia,
+        linkHash: member.sessionVia === 'browser' ? linkHash : null,
+        adminConfirmedAt: member.adminConfirmedAt,
+        expiresAt: member.sessionExpiresAt
+      });
       log('link_rotated', member.code);
-      return accessToken;
+      return { ...session, linkToken, linkExpiresAt };
     });
   }
 
@@ -608,7 +601,7 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
         devices: q.devicesOf.all(member.id),
         // у покупателя срок свой у каждого места (ключа)
         slots: member.role === 'client' ? q.slotsOf.all(member.id) : null,
-        hasAccess: q.countTokensOf.get(member.id).n > 0,
+        hasAccess: sessions.hasAccess(member.id),
         inviteExpiresAt: inviteExpiresAt > time ? inviteExpiresAt : null
       };
     });
@@ -663,6 +656,7 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
 
   async function sweep() {
     q.deleteExpiredInvites.run(now());
+    sessions.sweep();
     const stale = q.stalePending.all(now() - LIMITS.pendingTtl);
     return stale.length ? cleanPending(stale) : 0;
   }
@@ -674,12 +668,19 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
     relinkMember,
     peekInvite,
     activateInvite,
-    memberByToken,
+    memberByToken: sessions.find,
+    browserLogin: sessions.browserLogin,
+    shortcut: sessions.shortcut,
+    shortcutLinkExists: sessions.shortcutLinkExists,
+    revokeSession: sessions.revoke,
+    issueAdminCode: sessions.issueCode,
+    issueAdminRecoveryCode: sessions.issueRecoveryCode,
+    confirmAdmin: sessions.confirm,
     telegramLogin,
     memberByCode,
     memberByChat,
     memberById: (id) => q.memberById.get(id) ?? null,
-    rotateAccessToken,
+    rotatePersonalLink,
     devicesOf,
     addDevice: changes.track(addDevice),
     deviceOf,

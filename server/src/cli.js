@@ -18,6 +18,7 @@ import { vpnChanges } from './vpnSnapshot.js';
 const USAGE = `Команды:
   invite [--admin] [--devices N]  новый участник и ссылка-приглашение
   relink КОД                      новое приглашение взамен потерянной ссылки
+  admin-code КОД                  одноразовый код подтверждения администратора на 5 минут
   list                            участники и устройства
   duckdns [--takeover]            сторож IP: проверить записи DuckDNS сейчас; с --takeover —
                                   направить имена на этот сервер (после переезда)
@@ -177,6 +178,13 @@ async function main(argv, {
         out(`Новое приглашение для ${member.code}: ${config.publicUrl}/i/${inviteToken}`);
         return;
       }
+      case 'admin-code': {
+        const member = portal.memberByCode(argument);
+        const code = portal.issueAdminRecoveryCode(member);
+        if (!code) throw new PortalError(404, 'Укажите код участника с ролью администратора');
+        out(`Код подтверждения для ${member.code} (5 минут): ${code}`);
+        return;
+      }
       case 'list': {
         for (const member of portal.listMembers()) {
           const limit = member.role === 'admin' ? '' : `/${member.device_limit}`;
@@ -214,6 +222,7 @@ async function main(argv, {
       case 'restored': {
         const remove = db.prepare('DELETE FROM settings WHERE key = ?');
         for (const key of SERVER_STATE) remove.run(key);
+        db.exec('DELETE FROM sessions; DELETE FROM admin_confirmations');
         // бэкап — только после restore-vpn, с прежними ключами сервера
         db.prepare("INSERT INTO settings (key, value) VALUES ('backup_last_at', ?)").run(String(Date.now()));
         const members = portal.listMembers();

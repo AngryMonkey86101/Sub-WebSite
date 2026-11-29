@@ -69,6 +69,8 @@ function deviceStatus(device, peer, nowMs, { monthly = false } = {}) {
 
 // section — раздел для навигации админа: 'cabinet', 'admin' или 'shop'
 // miniApp — страница внутри Telegram: тема Telegram и сигнал «готово» (static/tg.js)
+const hasShortcut = (member) => member?.role !== 'admin' && Boolean(member?.sessionLinkHash);
+
 function layout({ title, member, body, section, miniApp = member?.sessionVia === 'tg' }) {
   const current = (name) => (section === name ? 'page' : 'false');
   return html`<!doctype html>
@@ -82,7 +84,7 @@ function layout({ title, member, body, section, miniApp = member?.sessionVia ===
 <title>${title} · Nomad VPN</title>
 <link rel="icon" href="/static/icon-192.png">
 <link rel="apple-touch-icon" href="/static/icon-180.png">
-${member?.token ? html`<link rel="manifest" href="/manifest.webmanifest?t=${member.token}">` : ''}
+${hasShortcut(member) ? html`<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">` : ''}
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/app.js" defer></script>
 ${miniApp ? html`<script src="/static/tg.js" defer></script>` : ''}
@@ -98,6 +100,7 @@ ${miniApp ? html`<script src="/static/tg.js" defer></script>` : ''}
     <a href="/admin" aria-current="${current('admin')}">Админка</a>
     <a href="/admin/shop" aria-current="${current('shop')}">Продажи</a>`
       : ''}
+    <form method="post" action="/logout"><button type="submit">Выйти</button></form>
   </nav>`
     : ''}
 </header>
@@ -136,14 +139,15 @@ function invitePage({ token, member }) {
   });
 }
 
-function personalLinkPage({ member, personalUrl, rotated }) {
+function personalLinkPage({ member, personalUrl, expiresAt, rotated }) {
   return layout({
     title: 'Личная ссылка',
     member,
     body: html`
       <h1>${rotated ? 'Новая личная ссылка' : 'Доступ получен'}</h1>
       ${rotated ? html`<p>Прежняя ссылка больше не работает.</p>` : ''}
-      <p>Ваша личная ссылка — сохраните её в закладки или в заметки. По ней вы откроете кабинет с любого устройства. Никому её не пересылайте.</p>
+      <p>Сохраните личную ссылку в закладках или заметках. Она действует до ${formatMsk(expiresAt)}. Никому её не пересылайте.</p>
+      ${member.role === 'admin' ? html`<p>Для следующего входа и подтверждения действий понадобится одноразовый код.</p>` : ''}
       ${copyField('personal-link', personalUrl, 2)}
       <p><a class="button" href="/">Открыть кабинет</a></p>`
   });
@@ -156,7 +160,7 @@ function homeScreenSection() {
   return html`
       <section data-install-section>
         <h2>Ярлык на экране «Домой»</h2>
-        <p class="muted">Ярлык открывает кабинет одним нажатием, без личной ссылки. Если выпустите новую личную ссылку, ярлык нужно добавить заново.</p>
+        <p class="muted">Ярлык работает, пока действует личная ссылка. После замены ссылки добавьте ярлык заново.</p>
         <button type="button" class="primary" data-install>Добавить на экран «Домой»</button>
         <details id="install-help">
           <summary>Как добавить вручную</summary>
@@ -256,7 +260,7 @@ function cabinetPage({ member, devices, statuses, protocols, traffic = null, slo
         <button type="submit" class="primary">Получить ключ</button>
       </form>`}
 
-      ${member.token ? homeScreenSection() : ''}
+      ${hasShortcut(member) ? homeScreenSection() : ''}
 
       <h2>Личная ссылка</h2>
       <p class="muted">Если кто-то мог увидеть вашу личную ссылку, выпустите новую — старая перестанет работать.</p>
@@ -663,6 +667,27 @@ function telegramLinkPage({ admin, url, expiresAt }) {
   });
 }
 
+function adminConfirmPage({ member, sent, message, canSend }) {
+  return layout({
+    title: 'Подтверждение входа',
+    member,
+    body: html`
+      <h1>Подтвердите вход администратора</h1>
+      ${message ? html`<p class="warning" role="alert">${message}</p>` : ''}
+      ${sent ? html`<p class="notice">Код отправлен в личный чат администратора. Он действует 5 минут.</p>` : ''}
+      ${canSend ? html`<form method="post" action="/admin/confirm/send">
+        <button type="submit">Отправить код в Telegram</button>
+      </form>` : ''}
+      <form method="post" action="/admin/confirm" class="stack">
+        <label>Одноразовый код
+          <input name="code" autocomplete="one-time-code" spellcheck="false" maxlength="43" required>
+        </label>
+        <button type="submit" class="primary">Подтвердить вход</button>
+      </form>
+      <p class="muted">Код также можно получить на сервере командой <code>node src/cli.js admin-code ${member.code}</code> в контейнере портала.</p>`
+  });
+}
+
 function rebootPage({ admin }) {
   return layout({
     title: 'Перезагрузка',
@@ -942,6 +967,7 @@ export {
   adminPage,
   inviteCreatedPage,
   telegramLinkPage,
+  adminConfirmPage,
   rebootPage,
   shopPage,
   errorPage,
