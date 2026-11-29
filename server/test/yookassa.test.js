@@ -534,7 +534,7 @@ test('возврат: продление — срок уменьшается н�
   assert.ok(until > firstUntil);
   const preview = shop.refundPreview(renew.id);
   assert.equal(preview.newUntil, firstUntil, 'продление отменяется целиком');
-  assert.match(await admin.run('/refund', [String(renew.id)]), /срок ключа заказа уменьшится на 1 месяц/);
+  assert.match(await admin.run('/refund', [String(renew.id)]), /после пересчёта срок ключа — до/);
   await shop.refundOrder(renew.id);
   const member = portal.memberByChat('1600');
   assert.notEqual(member.status, 'paused', 'первый месяц ещё оплачен');
@@ -634,6 +634,92 @@ test('возврат: потерянный ответ восстанавлива
   assert.deepEqual(attempts[0], attempts[1]);
   assert.equal(yk.refunds.length, 1);
   assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(id).refunded, 80);
+});
+
+test('сроки: подтверждённый возврат первой покупки сохраняет продление и подарок', async (t) => {
+  const { db, yk, shop, portal, paidOrder, advance, now } = setup();
+  t.after(() => db.close());
+  const first = await paidOrder('1650', 'order:1m:1:300');
+  const member = portal.memberByChat('1650');
+  const [slot] = portal.slotsOf(member.id);
+  await paidOrder('1650', `rorder:${slot.id}:1m:300`);
+  await shop.gift(member.code, '5');
+  const before = portal.memberById(member.id).paid_until;
+
+  advance(8 * DAY);
+  yk.state.refundStatus = 'pending';
+  const requested = await shop.refundOrder(first.id);
+  assert.equal(requested.pending, true);
+  assert.equal(portal.memberById(member.id).paid_until, before);
+  advance(DAY);
+  yk.refunds.at(-1).refund.status = 'succeeded';
+  await shop.refundNotice(requested.refundId);
+  assert.equal(portal.memberById(member.id).paid_until, now() + before - slot.until);
+  assert.ok(portal.slotsOf(member.id)[0].until > now());
+});
+
+test('сроки: возврат уже использованной покупки сохраняет первоначальные даты продления', async (t) => {
+  const { db, shop, portal, paidOrder, advance, now } = setup();
+  t.after(() => db.close());
+  const first = await paidOrder('1651', 'order:1m:1:300');
+  const member = portal.memberByChat('1651');
+  const [slot] = portal.slotsOf(member.id);
+  await paidOrder('1651', `rorder:${slot.id}:1m:300`);
+  const before = portal.memberById(member.id).paid_until;
+  advance(slot.until - now() + DAY);
+  const result = await shop.refundOrder(first.id);
+  assert.equal(result.newUntil, null);
+  assert.equal(portal.memberById(member.id).paid_until, before);
+});
+
+test('сроки: заказ на продление владеет сроком места, созданного взамен удалённого', async (t) => {
+  const { db, yk, shop, portal, paidOrder, now } = setup();
+  t.after(() => db.close());
+  const first = await paidOrder('1652', 'order:1m:1:300');
+  const member = portal.memberByChat('1652');
+  const [slot] = portal.slotsOf(member.id);
+  const { order } = await shop.createOrder('1652', '1m', 1, { renew: slot.id });
+  db.prepare('DELETE FROM slots WHERE id = ?').run(slot.id);
+  const unrelated = await paidOrder('1653', 'order:1m:1:300');
+  assert.notEqual(portal.slotsOf(portal.memberByChat('1653').id)[0].id, slot.id);
+  yk.succeed(order.payment_id);
+  await shop.paymentNotice(order.payment_id);
+  const [replacement] = portal.slotsOf(member.id);
+  assert.equal(replacement.order_id, order.id);
+  assert.notEqual(replacement.id, slot.id);
+
+  assert.equal((await shop.refundOrder(first.id)).termReview, false);
+  assert.equal(portal.slotsOf(member.id)[0].until, replacement.until);
+  await shop.refundOrder(order.id);
+  assert.equal(portal.slotsOf(member.id)[0].until, now());
+  assert.equal(portal.slotsOf(portal.memberByChat('1653').id)[0].order_id, unrelated.id);
+});
+
+test('сроки: старая история восстанавливается по точным связям, расхождение сохраняет текущий срок', async (t) => {
+  const { db, portal, makeShop, paidOrder, now } = setup();
+  t.after(() => db.close());
+  const first = await paidOrder('1654', 'order:1m:1:300');
+  const member = portal.memberByChat('1654');
+  const [slot] = portal.slotsOf(member.id);
+  await paidOrder('1654', `rorder:${slot.id}:1m:300`);
+  const later = portal.memberById(member.id).paid_until;
+  const ambiguous = await paidOrder('1655', 'order:1m:1:300');
+  const other = portal.memberByChat('1655');
+  const otherUntil = other.paid_until + DAY;
+  db.exec('DELETE FROM slot_terms; UPDATE orders SET term_slots_recorded = 0');
+  db.prepare('UPDATE slots SET until = ? WHERE member_id = ?').run(otherUntil, other.id);
+  db.prepare('UPDATE members SET paid_until = ? WHERE id = ?').run(otherUntil, other.id);
+
+  const restarted = makeShop();
+  assert.equal(portal.memberById(member.id).paid_until, later);
+  assert.equal(portal.memberById(other.id).paid_until, otherUntil);
+  await restarted.refundOrder(first.id);
+  assert.equal(portal.memberById(member.id).paid_until, now() + later - slot.until);
+
+  const refund = await restarted.refundOrder(ambiguous.id);
+  assert.equal(refund.termReview, true);
+  assert.equal(portal.memberById(other.id).paid_until, otherUntil);
+  assert.deepEqual(restarted.status().accessReview.map((order) => order.id), [ambiguous.id]);
 });
 
 test('отчёт о продажах: выручка за вычетом возвратов, тарифы, новые и продления, пробный период, лимит самозанятого', async () => {

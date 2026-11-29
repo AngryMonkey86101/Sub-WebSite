@@ -434,7 +434,8 @@ function createApp({
       if (params[1] === 'refund') {
         limit(`refund:${admin.id}`, 20, HOUR);
         const result = await shop.refundOrder(toId(params[0]), form.get('amount') || null, { forgive: form.get('forgive') === '1' });
-        return redirect(result.pending ? '/admin/shop?refund_pending=1#refunds' : '/admin/shop?refunded=1#history');
+        if (result.pending) return redirect('/admin/shop?refund_pending=1#refunds');
+        return redirect(result.termReview || result.referral?.termReview ? '/admin/shop?refunded=1#access-review' : '/admin/shop?refunded=1#history');
       }
       if (params[1] === 'grant') await shop.grantOrder(toId(params[0]));
       else shop.cancelOrder(toId(params[0]));

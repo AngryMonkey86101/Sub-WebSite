@@ -684,7 +684,8 @@ const orderLine = (order) => {
 // Что будет со скидкой пригласившего при полном возврате за заказ друга — для окна подтверждения
 function referralRefundNote(referral) {
   if (!referral) return '';
-  if (referral.used) return ` Этот покупатель пришёл по приглашению ${referral.code}, и тот уже купил со скидкой ${referral.percent}%: его срок убавится на ${referral.cutDays} дн. (галка «не убавлять» — простить).`;
+  if (referral.used && referral.cutDays) return ` Этот покупатель пришёл по приглашению ${referral.code}, и тот уже купил со скидкой ${referral.percent}%: его срок убавится на ${referral.cutDays} дн. (галка «не убавлять» — простить).`;
+  if (referral.termReview) return ` Срок заказа со скидкой у ${referral.code} требует сверки.`;
   return ` Скидка ${referral.percent}% у пригласившего ${referral.code} за этого друга будет снята${referral.pendingOrder ? `, его заказ №${referral.pendingOrder} со скидкой отменится` : ''}.`;
 }
 
@@ -773,6 +774,12 @@ function shopPage({ admin, shop, notice, nowMs }) {
       ${refunds.length ? html`<h2 id="refunds">Возвраты</h2>
       <ul class="events">${refunds.map((refund) => html`
         <li>Заказ №${refund.order_id} · ${formatRub(refund.amount)} · ${REFUND_STATUS[refund.status]}${refund.reason ? html` (${refund.reason})` : ''}${refund.provider_id ? html` · операция <code>${refund.provider_id}</code>` : ''}</li>
+      `)}</ul>` : ''}
+
+      ${shop.accessReview.length ? html`<h2 id="access-review">Сроки доступа на сверке</h2>
+      <p class="muted">У этих заказов история мест неполная. Сроки, которые требуют сверки, сохранены.</p>
+      <ul class="events">${shop.accessReview.map((order) => html`
+        <li>Заказ №${order.id}${order.code ? html` · <b>${order.code}</b>` : ''} · ID мест ${order.slots}</li>
       `)}</ul>` : ''}
 
       <h2 id="catalog">Тарифы и цены</h2>
@@ -866,7 +873,7 @@ function shopPage({ admin, shop, notice, nowMs }) {
         <li>
           <span class="muted">${formatMsk(order.paid_at ?? order.created_at)}</span> ${orderLine(order)} · ${order.status === 'paid' ? ORDER_METHOD[order.method] ?? ORDER_STATUS.paid : ORDER_STATUS[order.status] ?? order.status}${order.code ? html` · <b>${order.code}</b>` : ''}${order.refunded ? html` · <b>возвращено ${formatRub(order.refunded)}</b>` : ''}
           ${order.status === 'paid' && order.kind === 'paid' && order.refunded < order.amount && !refundOrders.has(order.id)
-            ? html`<form method="post" action="/admin/orders/${order.id}/refund" class="inline refund" data-confirm="Вернуть деньги по заказу №${order.id}? Пустая сумма — всё, что ещё не вернули (${order.amount - order.refunded} ₽): срок покупателя уменьшится на срок заказа.${referralRefundNote(order.referral)} Возврат не отменить.">
+            ? html`<form method="post" action="/admin/orders/${order.id}/refund" class="inline refund" data-confirm="Вернуть деньги по заказу №${order.id}? Пустая сумма возвращает остаток (${order.amount - order.refunded} ₽). При полном возврате портал снимет оставшийся срок этого заказа. Возврат необратим.${referralRefundNote(order.referral)}">
             <input type="number" name="amount" min="1" max="${order.amount - order.refunded}" placeholder="${order.amount - order.refunded}" aria-label="Сумма возврата, ₽">
             ${order.referral?.used ? html`<label class="check"><input type="checkbox" name="forgive" value="1"> не убавлять срок ${order.referral.code}</label>` : ''}
             <button type="submit" class="danger">Вернуть деньги</button>

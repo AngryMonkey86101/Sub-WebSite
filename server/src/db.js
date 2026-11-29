@@ -113,6 +113,17 @@ const SCHEMA = `
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS slots_member ON slots(member_id);
+  CREATE TABLE IF NOT EXISTS slot_terms (
+    id INTEGER PRIMARY KEY,
+    slot_id INTEGER NOT NULL REFERENCES slots(id) ON DELETE CASCADE,
+    order_id INTEGER REFERENCES orders(id),
+    starts_at INTEGER NOT NULL,
+    ends_at INTEGER NOT NULL CHECK (ends_at >= starts_at),
+    granted_ms INTEGER NOT NULL CHECK (granted_ms >= ends_at - starts_at),
+    untracked INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (slot_id, order_id)
+  );
+  CREATE INDEX IF NOT EXISTS slot_terms_order ON slot_terms(order_id) WHERE order_id IS NOT NULL;
 `;
 
 // Места покупателя (slots): у каждого оплаченного устройства свой срок. Ключ занимает место;
@@ -179,6 +190,8 @@ const ADDED_COLUMNS = [
   ['access_tokens', 'via', 'TEXT'],
   // заказ-продление: какие места продлить (номера мест через запятую); NULL — новые места
   ['orders', 'renew', 'TEXT'],
+  ['orders', 'term_slots_recorded', 'INTEGER NOT NULL DEFAULT 0'],
+  ['orders', 'access_review', 'TEXT'],
   // реферальная программа (shop.js): код ссылки приглашения участника; скидка в заказе — процент,
   // цена без скидки, чья скидка (referrer — пригласившему, invitee — приглашённому) и какая из rewards
   ['members', 'ref_code', 'TEXT'],

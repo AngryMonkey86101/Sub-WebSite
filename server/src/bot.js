@@ -188,13 +188,15 @@ function createBotCommands({ portal, config, watchdog = null, heartbeat = null, 
     const lines = [`💸 ${b(`Вернуть ${formatRub(preview.amount)} по заказу №${id}?`)}`, esc(`${order.code ?? 'покупатель удалён'}, ${shop.describeOrder(order)}`), ''];
     lines.push(preview.viaYooKassa ? 'Деньги вернёт ЮKassa туда, откуда была оплата. Срок доступа изменится после подтверждения полного возврата.' : 'Заказ оплачен вручную: деньги верните покупателю сами, бот только учтёт возврат.');
     if (preview.newUntil !== null) {
-      lines.push(preview.newUntil <= now() ? 'Возврат полный: доступ по заказу закончится сразу, ключи встанут на паузу.' : `Возврат полный: срок ${preview.slots.length === 1 ? 'ключа' : 'ключей'} заказа уменьшится на ${preview.periodLabel} — до ${formatMsk(preview.newUntil)}.`);
+      lines.push(preview.newUntil <= now() ? 'Возврат полный: доступ по заказу закончится сразу, ключи встанут на паузу.' : `Возврат полный: после пересчёта срок ${preview.slots.length === 1 ? 'ключа' : 'ключей'} — до ${formatMsk(preview.newUntil)}.`);
     } else if (!preview.full) {
       lines.push('Возврат частичный: срок доступа не меняется.');
     }
+    if (preview.termReview) lines.push('Часть истории доступа требует сверки. Затронутые сроки появятся в разделе «Продажи».');
     const ref = preview.referral;
-    if (ref?.used) lines.push(`Покупатель пришёл по приглашению ${code(ref.code)}, и тот уже купил со скидкой ${ref.percent}%: его срок убавится на ${ref.cutDays} дн. Простить — возврат из админки с галкой «не убавлять».`);
+    if (ref?.used && ref.cutDays) lines.push(`Покупатель пришёл по приглашению ${code(ref.code)}, и тот уже купил со скидкой ${ref.percent}%: его срок убавится на ${ref.cutDays} дн. Простить — возврат из админки с галкой «не убавлять».`);
     else if (ref) lines.push(`Скидка ${ref.percent}% у пригласившего ${code(ref.code)} за этого друга будет снята${ref.pendingOrder ? `, его заказ №${ref.pendingOrder} со скидкой отменится` : ''}.`);
+    if (ref?.termReview) lines.push('Срок по реферальной скидке требует сверки.');
     lines.push('', `Подтвердить: /refund_confirm ${i('(в течение минуты)')}`);
     return lines.join('\n');
   }
@@ -207,6 +209,7 @@ function createBotCommands({ portal, config, watchdog = null, heartbeat = null, 
     if (result.pending) return `💸 ${b(`Заказ №${asked.orderId}: запрошен возврат ${formatRub(result.amount)}.`)} ${result.review ? 'Требуется сверка в разделе «Продажи».' : 'Ожидается подтверждение ЮKassa.'}`;
     const lines = [`💸 ${b(`Заказ №${asked.orderId}: возвращено ${formatRub(result.amount)}`)}. Покупателю отправлено сообщение.`];
     if (result.newUntil !== null) lines.push(result.newUntil <= now() ? 'Доступ закончен, ключи на паузе.' : `Срок теперь до ${formatMsk(result.newUntil)}.`);
+    if (result.termReview || result.referral?.termReview) lines.push('Проверьте срок доступа в разделе «Продажи».');
     const ref = result.referral;
     if (ref?.days) lines.push(`${code(ref.code ?? '—')}: срок убавлен на ${ref.days} дн. — скидка за этого друга уже была потрачена.`);
     else if (ref?.revoked) lines.push(`${code(ref.code)}: скидка за этого друга снята.`);
