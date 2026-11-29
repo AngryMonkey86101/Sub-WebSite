@@ -221,6 +221,50 @@ test('Zomro собирает долго: ждём до предела, пише�
   assert.ok(clock - started >= 60 * 60000);
 });
 
+test('Zomro: сбой DNS во время сборки переживает несколько опросов того же заказа', async () => {
+  const z = fakeZomro();
+  const reports = [];
+  let clock = Date.UTC(2026, 10, 28, 5);
+  let failures = 6;
+  const cloud = createCloud({
+    settings,
+    fetch: async (url, init) => {
+      if (init.body.get('func') === 'instances' && failures > 0) {
+        failures -= 1;
+        throw new TypeError('fetch failed', { cause: { code: 'EAI_AGAIN' } });
+      }
+      return z.fetch(url, init);
+    },
+    now: () => clock,
+    wait: async (ms) => { clock += ms; }
+  });
+  const ordered = await cloud.order();
+  const server = await cloud.waitFor(ordered.name, { reportMs: 15000, progress: (report) => reports.push(report) });
+  assert.equal(server.name, ordered.name);
+  assert.equal(server.status, 'active');
+  assert.equal(z.orders.length, 1);
+  assert.ok(reports.some(({ status }) => /EAI_AGAIN/.test(status)));
+});
+
+test('Zomro: постоянный сбой DNS останавливает ожидание по сроку или отмене', async () => {
+  let clock = 0;
+  const cloud = createCloud({
+    settings,
+    fetch: async () => { throw new TypeError('fetch failed', { cause: { code: 'EAI_AGAIN' } }); },
+    now: () => clock,
+    wait: async (ms) => { clock += ms; }
+  });
+  const name = 'family-vpn-20261128-0500';
+  await assert.rejects(cloud.waitFor(name, { timeoutMs: 60000 }), { code: 'EAI_AGAIN', message: /подтвердить готовность сервера .* за 1 мин/ });
+  assert.ok(clock >= 60000 && clock < 75000);
+
+  const cancelled = new Error('ожидание отменено');
+  let checks = 0;
+  await assert.rejects(cloud.waitFor(name, {
+    shouldStop: () => { if (++checks === 2) throw cancelled; }
+  }), (err) => err === cancelled);
+});
+
 test('брошенный заказ: тест не дождался сервера — служба удаляет его, когда он появится', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatcher-orders-'));
   try {

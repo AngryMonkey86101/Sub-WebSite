@@ -7,6 +7,7 @@ import { stopper, CancelledError } from './cancel.js';
 import { chooseTariff } from './tariffPick.js';
 import { rotationKey } from './plannedRotation.js';
 import { msk } from './schedule.js';
+import { createState } from './state.js';
 
 // Переезд на новый сервер (docs/PLAN.md, раздел 15, этапы 5–7). Один и тот же порядок и для
 // переезда по команде, и для плановой смены, и для аварии:
@@ -35,12 +36,14 @@ import { msk } from './schedule.js';
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
 const MARK = 'family-vpn-dispatcher-migration';
+const PLANNED_DNS_RETRY_DELAYS = [5 * MIN, 15 * MIN, 30 * MIN];
 
 class MigrationError extends Error {}
+class OrderPreflightDnsError extends MigrationError {}
 
 const NAMES = { zomro: 'Zomro', aeza: 'Aeza' };
 
-function createMigration({ config, keys, state, plannedState, clouds = {}, backups, monitor, orders, notify, run, lookup, now = () => Date.now(), wait = sleep, tcp = tcpOpen, out = console.log, cancel = null }) {
+function createMigration({ config, keys, state, plannedState, handover = createState(config.dataDir, 'handover.json'), clouds = {}, backups, monitor, orders, notify, run, lookup, now = () => Date.now(), wait = sleep, tcp = tcpOpen, out = console.log, cancel = null }) {
   const dir = join(config.dataDir, 'migration');
   const lockFile = join(config.dataDir, 'migration.lock');
   const knownRoot = join(dir, 'known_hosts_root');
@@ -217,6 +220,68 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
 
   const identity = ({ id, name, ip, provider }) => ({ id, name, ip, provider });
 
+  async function checkNamesAndPortal(vpnHost, ip) {
+    const seen = await monitor.probeServer(ip);
+    return seen.ok && seen.ip === ip && (await resolves(vpnHost)) === ip;
+  }
+
+  async function verifyBackup(vpnHost, ip) {
+    const pulled = await backups.pull();
+    if (!pulled.ok) throw new MigrationError(`не получен бэкап с подтверждаемого VPS: ${pulled.error}`);
+    if (!(await checkNamesAndPortal(vpnHost, ip))) throw new MigrationError('имена или портал изменились во время получения бэкапа');
+  }
+
+  async function confirm({ ip, vpnHost: suppliedHost = null }) {
+    lock();
+    try {
+      const pending = handover.get('pending');
+      if (!pending) throw new MigrationError('нет переезда, ожидающего подтверждения');
+      const { server, previous, slot } = pending;
+      const rollback = ip === previous?.ip;
+      if (!ip || (!rollback && ip !== server.ip)) throw new MigrationError('IP должен совпадать с адресом нового или прежнего VPS из migrate-status');
+      const vpnHost = pending.vpnHost ?? suppliedHost;
+      if (!vpnHost || !/^[\w.-]+\.[\w.-]+$/.test(vpnHost) || (suppliedHost && suppliedHost !== vpnHost)) {
+        throw new MigrationError('проверьте имя VPN и при необходимости укажите его через --vpn-host ИМЯ');
+      }
+      if (!(await checkNamesAndPortal(vpnHost, ip))) throw new MigrationError('портал и имя VPN не подтвердили нужный VPS');
+      if (pending.backupIp !== ip) {
+        await backups.trustHost();
+        handover.set('pending', { ...pending, vpnHost, backupIp: ip });
+      }
+      await verifyBackup(vpnHost, ip);
+
+      const confirmedAt = now();
+      const job = slot == null ? null : plannedState?.get('job');
+      const matchesSlot = job?.at === slot && job?.server?.id === server.id && job?.server?.provider === server.provider;
+      if (rollback) {
+        const retirement = orders.list().find((entry) => entry.purpose === 'old' && entry.id === previous.id && entry.provider === previous.provider);
+        if (retirement) orders.done(retirement.name);
+        const rotation = state.get('rotation');
+        if (previous.id && rotation?.server?.ip !== ip) state.set('rotation', { ...rotation, server: identity(previous) });
+        if (matchesSlot) plannedState.set('job', { ...job, phase: 'failed', error: 'оператор подтвердил возврат на прежний VPS' });
+        phase('failed', { error: 'оператор подтвердил возврат на прежний VPS' });
+        handover.set('pending', null);
+        await notify(`↩ Прежний VPS ${ip} проверен и снова обслуживает портал и VPN. Уборка нового VPS оставлена оператору.`);
+        return { rollback: true };
+      }
+
+      if (previous?.ours && (previous.provider !== server.provider || previous.id !== server.id)) {
+        orders.track(previous.name, {
+          until: confirmedAt + config.migration.keepOldHours * HOUR,
+          purpose: 'old', provider: previous.provider, id: previous.id, confirmedAt
+        });
+      }
+      state.set('rotation', { lastAt: pending.cutoverAt ?? confirmedAt, server, previous: previous?.id ? identity(previous) : null });
+      if (matchesSlot) plannedState.set('job', { ...job, phase: 'done' });
+      phase('done', { finishedAt: confirmedAt, error: null });
+      handover.set('pending', null);
+      await notify(`✅ Новый VPS ${server.name} (${ip}) подтверждён. ${previous?.ours ? `Прежний VPS сохраняется ещё ${config.migration.keepOldHours} ч.` : 'Прежний VPS оставлен оператору.'}`);
+      return { rollback: false };
+    } finally {
+      unlock();
+    }
+  }
+
   async function preparedServer(expected) {
     const cloud = clouds[expected.provider];
     const server = (await cloud.servers()).find((candidate) => candidate.id === expected.id);
@@ -239,6 +304,8 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
   async function orderServer({ planned = false } = {}) {
     const errors = [];
     const list = providerList();
+    let orderStarted = false;
+    let preflightDnsFailure = false;
     for (const name of list) {
       const cloud = clouds[name];
       const settings = config[name];
@@ -268,6 +335,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           orders.track(wanted, tracking);
           submitted = wanted;
         }
+        orderStarted = true;
         ordered = await cloud.order({ name: wanted, ...extra });
         orders.track(ordered.name, tracking);
         if (submitted && submitted !== ordered.name) orders.done(submitted);
@@ -295,6 +363,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         await settle(server, Math.max(sshDeadline, now() + 10 * MIN));
         return server;
       } catch (err) {
+        preflightDnsFailure ||= !orderStarted && err.code === 'EAI_AGAIN';
         errors.push(`${NAMES[name]}: ${err.message}`);
         say(`✗ ${NAMES[name]}: ${err.message}`);
         if (submitted && !ordered) {
@@ -326,7 +395,9 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         if (name !== list.at(-1)) await notify(`⚠️ ${NAMES[name]} не дала сервер (${err.message}) — заказываю у следующего хостера: ${NAMES[list[list.indexOf(name) + 1]]}.`);
       }
     }
-    throw new MigrationError(`ни один хостер не дал сервер — ${errors.join('; ')}`);
+    const message = `ни один хостер не дал сервер — ${errors.join('; ')}`;
+    if (!orderStarted && preflightDnsFailure) throw new OrderPreflightDnsError(message);
+    throw new MigrationError(message);
   }
 
   // --- переезд ---
@@ -337,6 +408,10 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
     if (automatic && !providerList().length) throw new MigrationError(`Для автоматического переезда нет хостера в режиме auto (сейчас: ${config.providers.map((n) => `${NAMES[n]} — ${config.modes[n]}`).join(', ') || 'ни одного'})`);
     if (!providerList().length) throw new MigrationError('Хостер не настроен: впишите в .env ZOMRO_USER и ZOMRO_PASSWORD или AEZA_API_KEY');
     lock();
+    if (handover.get('pending')) {
+      unlock();
+      throw new MigrationError('предыдущий переезд ждёт подтверждения: migrate-status');
+    }
     let server = null;
     let frozen = null;
     const freezeAttempts = [];
@@ -352,7 +427,8 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         const pending = plannedState?.get('job');
         const expected = { prepare: 'preparing', finish: 'finishing' }[planned.stage];
         if (!expected || !config.rotation.enabled || pending?.phase !== expected || pending.at !== planned.at ||
-            pending.key !== rotationKey(config, state) || (finishPlanned && (now() < pending.at || !providerList().includes(pending.server?.provider)))) {
+            pending.key !== rotationKey(config, state) ||
+            (finishPlanned ? now() < pending.at || !providerList().includes(pending.server?.provider) : now() >= pending.at)) {
           throw new MigrationError('эта плановая смена уже не актуальна');
         }
         job = pending;
@@ -399,11 +475,13 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
 
       // 3. заморозка старого — напрямую, иначе через новый сервер
       if (finishPlanned && (await resolves()) !== oldIp) throw new MigrationError('адрес исходного портала изменился перед заморозкой');
+      let pending = { server: identity(server), previous: oldServer ? { ...identity(oldServer), ours: oldServer.ours } : { ip: oldIp }, slot: job?.at ?? null };
+      handover.set('pending', pending);
       phase('freeze');
       if (finishPlanned) savePlan({ freezeStarted: true });
       let final = null;
       for (const [how, options] of [['напрямую', {}], ['через новый сервер', { proxy: viaNew(server) }]]) {
-        if (finishPlanned) freezeAttempts.push(options);
+        freezeAttempts.push(options);
         try {
           final = await backups.freeze(options);
           frozen = options;
@@ -434,13 +512,8 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       } catch (err) {
         // имена DuckDNS переносятся на шаге 7/7: упало там — они, может быть, уже на новом (DNS
         // ещё может отдавать старый IP). Тогда не откатывать: старый портал проснулся бы вторым ботом
-        if (finishPlanned) {
-          // При обрыве SSH удалённая команда могла продолжиться. Без подтверждённой
-          // остановки до шага смены имён сохраняем оба VPS для проверки.
-          namesMoved = restoreStarted && (!/код 1\b[\s\S]*Остановка на шаге «[1-6]\/7\b/.test(err.message) || (await resolves()) !== oldIp);
-        } else {
-          namesMoved = /7\/7/.test(err.message) || (await resolves()) === server.ip;
-        }
+        // При потере связи удалённая команда могла продолжиться.
+        namesMoved = restoreStarted && (!/код 1\b[\s\S]*Остановка на шаге «[1-6]\/7\b/.test(err.message) || !oldIp || (await resolves()) !== oldIp);
         throw err;
       }
       namesMoved = true;
@@ -450,52 +523,45 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       // 5. проверка из РФ
       phase('verify');
       const names = /^DNS_NAMES ([\w.-]+) ([\w.-]+)\r?$/m.exec(restored);
-      if (finishPlanned && names?.[1] !== config.portalHost) throw new MigrationError('не удалось подтвердить имена портала и VPN после восстановления');
+      if (names?.[1] !== config.portalHost) throw new MigrationError('не удалось подтвердить имена портала и VPN после восстановления');
+      const vpnHost = names[2];
+      pending = { ...pending, vpnHost, cutoverAt: now() };
+      handover.set('pending', pending);
+      // Ключ диспетчера у root больше не нужен после завершения восстановления.
+      await rootSshRetry(server, `sed -i '/${MARK}/d' /root/.ssh/authorized_keys`, { timeoutMs: MIN });
       const verifyDeadline = now() + 15 * MIN;
-      let seen = null;
-      let reachable = false;
-      for (;;) {
-        seen = await monitor.probeServer();
-        reachable = seen.ok && seen.ip === server.ip && (!finishPlanned || (await resolves(names[2])) === server.ip);
-        if (reachable || now() >= verifyDeadline) break;
+      while (!(await checkNamesAndPortal(vpnHost, server.ip))) {
+        if (now() >= verifyDeadline) throw new MigrationError('портал и имя VPN не подтвердили переход на новый VPS из РФ');
         await wait(30000);
       }
-      if (finishPlanned && !reachable) throw new MigrationError('портал и имя VPN не подтвердили переход на новый VPS из РФ');
-      say(reachable ? `✓ Из РФ: ${config.portalHost} → ${server.ip}, портал отвечает` : `⚠️ Из РФ новый сервер пока не виден: ${seen.reason ?? `имя ведёт на ${seen.ip}`}`);
       await backups.trustHost();
-      const pulled = await backups.pull();
-      if (finishPlanned && !pulled.ok) throw new MigrationError(`не получен бэкап с нового VPS: ${pulled.error}`);
-      say(pulled.ok ? '✓ Бэкап с нового сервера получен' : `⚠️ Бэкап с нового сервера не получен: ${pulled.error}`);
-      // ключ диспетчера у root больше не нужен
-      await rootSshRetry(server, `sed -i '/${MARK}/d' /root/.ssh/authorized_keys`, { timeoutMs: MIN });
-
-      // 6. старый сервер — на удаление после переподключения семьи
-      let oldNote = '';
-      if (oldServer && (oldServer.provider !== server.provider || oldServer.id !== server.id)) {
-        if (oldServer.ours) {
-          orders.track(oldServer.name, { until: now() + config.migration.keepOldHours * HOUR, purpose: 'old', provider: oldServer.provider, id: oldServer.id });
-          oldNote = `Старый сервер ${oldServer.name} удалю через ${config.migration.keepOldHours} ч.`;
-        } else {
-          oldNote = `Старый сервер ${oldServer.name || oldServer.id} (id ${oldServer.id}) создан не диспетчером — удалите его сами: в кабинете Zomro или командой remove ${oldServer.id} --yes --foreign.`;
-        }
-      }
-      state.set('rotation', { lastAt: now(), server: identity(server), previous: oldServer ? identity(oldServer) : null });
-      phase('done', { finishedAt: now() });
-      if (finishPlanned) savePlan({ phase: 'done' });
-      say(`✓ Переезд закончен за ${elapsed()}. ${oldNote}`);
-      await notify(`✅ Переезд ${reason} закончен за ${elapsed()}: ${config.portalHost} → ${server.ip} (${server.name}).${reachable ? '' : ' ⚠️ Из РФ новый сервер пока не виден — проверьте через 15 минут.'} Семье: выключить и включить VPN. ${oldNote}`);
-      return { ok: true, server, reachable };
+      handover.set('pending', { ...pending, backupIp: server.ip });
+      await verifyBackup(vpnHost, server.ip);
+      phase('awaiting-vpn');
+      if (finishPlanned) savePlan({ phase: 'awaiting-vpn' });
+      const confirmation = `Портал и бэкап проверены. Подключитесь к VPN контрольным ключом и подтвердите: node src/cli.js migrate-confirm ${server.ip} --vpn-ok. Прежний VPS сохранён.`;
+      say(confirmation);
+      await notify(confirmation);
+      return { ok: true, server, reachable: true, awaitingConfirmation: true };
     } catch (err) {
       if (planned && !job) throw err;
       const message = err.message;
       say(`✗ ${message}`);
       state.set('migration', { ...(state.get('migration') ?? {}), phase: 'failed', error: message, updatedAt: now() });
+      if (planned?.stage === 'prepare' && err instanceof OrderPreflightDnsError) {
+        const retries = job.retries ?? 0;
+        const delay = PLANNED_DNS_RETRY_DELAYS[retries];
+        const retryAt = delay === undefined ? null : now() + delay;
+        if (retryAt !== null && retryAt < job.at) {
+          savePlan({ phase: 'retry', error: message, retries: retries + 1, retryAt });
+          await notify(`⚠️ Плановая смена на ${msk(job.at)}: сбой DNS до заказа VPS. Повторю подготовку после ${msk(retryAt)}. Старый сервер не трогали.`);
+          return { ok: false, retryAt };
+        }
+      }
       if (namesMoved) {
         if (server) orders.done(server.name);
         if (finishPlanned) savePlan({ phase: 'needs-check', error: message });
-        await notify(finishPlanned
-          ? `⚠️ Плановая смена требует проверки DNS и работы портала: ${message}. Оба VPS сохранены.`
-          : `⚠️ Переезд: имена уже на новом сервере ${server?.ip}, но не всё прошло гладко: ${message}. Откатывать нечего — проверьте портал и бота.`);
+        await notify(`⚠️ Переезд требует проверки DNS и работы портала: ${message}. Оба VPS сохранены.`);
         throw err;
       }
       // откат: старый — разморозить, новый — удалить
@@ -518,7 +584,8 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           await notify(`⚠️ Плановая смена остановлена. Проверьте старый портал и выполните unfreeze при необходимости. Оба VPS сохранены.`);
           throw err;
         }
-        await notify(`⚠️ Переезд не удался, и старый сервер не разморозился: ${unfreezeError.message}. Бот и сайт остановлены — выполните unfreeze.`);
+        await notify(`⚠️ Переезд не удался, и разморозка не подтверждена: ${unfreezeError.message}. Оба VPS сохранены. Проверьте старый портал и выполните unfreeze при необходимости.`);
+        throw err;
       }
       // неудачные заказы orderServer убрал сам; здесь — готовый новый сервер
       const target = server;
@@ -531,6 +598,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           say(`  новый сервер удалю позже (учёт заказов): ${e.message}`);
         }
       }
+      handover.set('pending', null);
       if (planned) savePlan({ phase: 'failed', error: message });
       await notify(`⚠️ Переезд ${reason} не удался: ${message}. ${restoredOld ? 'Старый сервер снова работает.' : unfreezeError ? 'Старый сервер требует проверки.' : 'Старый сервер не трогали.'}`);
       throw err;
@@ -539,7 +607,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
     }
   }
 
-  return { migrate };
+  return { migrate, confirm };
 }
 
 export { createMigration, MigrationError };

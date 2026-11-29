@@ -6,13 +6,17 @@
 // клиент терпим к форме ответа: понимает и «классический» JSON BILLmanager ({"doc": {"x": {"$": "1"}}}),
 // и упрощённый. Пароль и ключ сессии не попадают ни в тексты ошибок, ни в журналы.
 
+import { setTimeout as sleep } from 'node:timers/promises';
+
 const DEFAULT_URL = 'https://api.zomro.com/';
+const DNS_RETRY_DELAYS = [1000, 3000];
 
 class ZomroError extends Error {
-  constructor(message, { status = null, type = null } = {}) {
+  constructor(message, { status = null, type = null, code = null } = {}) {
     super(message);
     this.status = status;
     this.type = type;
+    this.code = code;
   }
 }
 
@@ -39,26 +43,34 @@ function elems(doc) {
 }
 
 // settings: { url, user, password } — пароль хранится только в памяти процесса
-function createZomro({ settings, fetch = globalThis.fetch, timeoutMs = 30000 }) {
+function createZomro({ settings, fetch = globalThis.fetch, timeoutMs = 30000, wait = sleep }) {
   const base = new URL(settings.url || DEFAULT_URL);
   let session = null;
 
-  async function raw(params, { auth = true } = {}) {
+  async function raw(params, { auth = true, readOnly = false } = {}) {
     const body = new URLSearchParams({ out: 'json', lang: 'ru', ...params });
     if (auth) {
       if (session) body.set('auth', session);
       else body.set('authinfo', `${settings.user}:${settings.password}`);
     }
     let res;
-    try {
-      res = await fetch(base, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body,
-        signal: AbortSignal.timeout(timeoutMs)
-      });
-    } catch (err) {
-      throw new ZomroError(`Zomro недоступна (${err.cause?.code ?? err.name})`);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        res = await fetch(base, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body,
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        break;
+      } catch (err) {
+        const code = err.cause?.code ?? err.code ?? err.name;
+        if (!readOnly || code !== 'EAI_AGAIN' || attempt >= DNS_RETRY_DELAYS.length) {
+          const detail = code === 'EAI_AGAIN' ? ' — временный сбой разрешения DNS' : '';
+          throw new ZomroError(`Zomro недоступна (${code})${detail}`, { code });
+        }
+        await wait(DNS_RETRY_DELAYS[attempt]);
+      }
     }
     const text = await res.text();
     let data;
@@ -89,9 +101,11 @@ function createZomro({ settings, fetch = globalThis.fetch, timeoutMs = 30000 }) 
   }
 
   const call = (func, params = {}) => raw({ func, ...params });
-  const list = async (func, params = {}) => elems(await call(func, params));
+  // BILLmanager использует POST и для чтения, и для заказа. Повторы включаются явно.
+  const read = (func, params = {}) => raw({ func, ...params }, { readOnly: true });
+  const list = async (func, params = {}) => elems(await read(func, params));
 
-  return { login, call, list, base: base.href, hasSession: () => Boolean(session) };
+  return { login, call, read, list, base: base.href, hasSession: () => Boolean(session) };
 }
 
 export { createZomro, ZomroError, plain, elems, DEFAULT_URL };

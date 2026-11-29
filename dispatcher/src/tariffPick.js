@@ -4,8 +4,8 @@
 // Ни одного — ошибка: переезд идёт к следующему хостеру. 25.11.2026 Zomro приняла заказ на
 // тариф без свободных мест и 90 минут держала сервер «в сборке» — так время не теряется.
 //
-// Проверка сама не удалась (API хостера ответил ошибкой на список тарифов) — заказ выбранного
-// тарифа, как раньше: проверка не должна мешать переезду, который без неё прошёл бы.
+// Ошибка списка тарифов обычно допускает заказ выбранного тарифа. Если API не разрешается
+// через DNS, переносим попытку до отправки заказа.
 
 const price = (t) => (typeof t.perDay === 'number' ? t.perDay : Infinity);
 
@@ -17,6 +17,7 @@ async function chooseTariff({ provider, cloud, settings }) {
   try {
     list = await cloud.tariffs();
   } catch (err) {
+    if (err.code === 'EAI_AGAIN') throw err;
     return { tariff: null, os: null, changed: false, skipped: [], warning: `тарифы не проверены (${err.message}) — заказываю выбранный` };
   }
   const chosen = list.find((t) => t.pricelist === selected && (provider !== 'zomro' || t.datacenter === String(settings.datacenter ?? ''))) ?? null;
@@ -31,6 +32,7 @@ async function chooseTariff({ provider, cloud, settings }) {
     try {
       [r] = await cloud.check({ list: [t] });
     } catch (err) {
+      if (err.code === 'EAI_AGAIN') throw err;
       r = { ...t, can: false, reason: err.message };
     }
     // у Zomro в форме бывает без списка образов: тогда — образ из настроек (тот же дата-центр)

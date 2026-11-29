@@ -46,6 +46,7 @@ const HELP = `Команды:
               хостера, иначе по очереди CLOUD_ORDER, включая хостеров «по запросу») (заказ, сборка, перенос) — часы; запускать
               в фоне (меню, пункт «Переезд сейчас»)
   migrate-status  как идёт или чем закончился последний переезд
+  migrate-confirm IP --vpn-ok [--vpn-host ИМЯ]  подтвердить проверенный VPN после переезда или отката
   migrate-abandon  после перезапуска диспетчера: прерванный переезд — снять его замок и записать
               «не удался» (меню, «Перезапустить диспетчер»). Заказанный сервер — в учёте заказов
   root-password [ИМЯ]  пароль root сервера, созданного диспетчером (по умолчанию — текущего)
@@ -303,13 +304,13 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
           out(`Сервер ${target.name || target.id} создан не диспетчером. Если его точно нужно удалить: delete-queue add ${providerArg} ${idArg} --foreign`);
           return 2;
         }
-        if (d.state.get('rotation')?.server?.ip && target.ip === d.state.get('rotation').server.ip) {
-          out(`Сервер ${target.name} — рабочий (на нём сейчас портал и VPN). Его диспетчер в очередь не поставит`);
+        if (d.planned.protects(providerArg, target)) {
+          out(`Сервер ${target.name} защищён: используется порталом или участвует в переезде.`);
           return 1;
         }
         d.orders.enqueue({ provider: providerArg, id: target.id, name: target.name, foreign });
         out(`✓ ${target.name || target.id} (${NAMES[providerArg]}, сейчас: ${target.status ?? '?'}) — в очереди на удаление. Служба удалит его, как только хостер позволит (проверка раз в 10 минут)`);
-        const r = await d.orders.sweep({ clouds: d.clouds, notify: d.notify });
+        const r = await d.orders.sweep({ clouds: d.clouds, notify: d.notify, protects: d.planned.protects, retirementReady: d.planned.retirementReady });
         if (r.removed.length) out(`✓ Уже удалён: ${r.removed.join(', ')}`);
         else if (r.waiting.length) out('… Пока собирается — хостер удалить не даёт, жду');
         return 0;
@@ -348,8 +349,9 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
         return 0;
       }
       out(`Следующая смена: ${msk(s.next)} — через ${span(s.left)}`);
-      out(`Заказ нового сервера: ${msk(s.orderAt)}${s.orderAt <= Date.now() ? ' (время уже наступило)' : ` — через ${span(s.orderAt - Date.now())}`}`);
-      if (d.planned.needsAttention()) out(`⚠️ Плановая смена приостановлена: ${job.error}. Проверьте оба VPS и DNS.`);
+      const orderLabel = s.retry ? 'Повтор подготовки после сбоя DNS' : 'Заказ нового сервера';
+      out(`${orderLabel}: ${msk(s.orderAt)}${s.orderAt <= Date.now() ? ' (время уже наступило)' : ` — через ${span(s.orderAt - Date.now())}`}`);
+      if (d.planned.needsAttention()) out('⚠️ Плановая смена приостановлена. Проверьте оба VPS и DNS: migrate-status.');
       else if (!config.autoProviders.length) out('⚠️ Плановая смена не запустится: нет хостеров в режиме auto.');
       else if (job?.phase === 'failed') out(`⚠️ Плановая смена на ${msk(job.at)} не удалась: ${job.error}`);
       return 0;
@@ -471,7 +473,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       if (planned >= 0) {
         const [stage, slot] = argv.slice(planned + 1);
         const r = await d.migration({ out }).migrate({ reason: 'по расписанию', automatic: true, planned: { stage, at: Number(slot) } });
-        return r.ok ? 0 : 1;
+        return r.ok || r.retryAt ? 0 : 1;
       }
       // --provider ИМЯ — только у этого хостера; иначе все по CLOUD_ORDER (и те, что «по запросу»)
       const i = argv.indexOf('--provider');
@@ -487,17 +489,33 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       const r = await d.migration({ out }).migrate({ reason: chosen ? `по команде, ${NAMES[chosen]}` : 'по команде', providers: chosen ? [chosen] : null });
       return r.ok ? 0 : 1;
     }
+    case 'migrate-confirm': {
+      const [, ip] = argv;
+      const hostOption = argv.indexOf('--vpn-host');
+      if (!ip || !argv.includes('--vpn-ok') || (hostOption >= 0 && !argv[hostOption + 1])) {
+        out('После контрольного подключения к VPN: migrate-confirm IP --vpn-ok [--vpn-host ИМЯ]');
+        return 2;
+      }
+      const r = await d.migration({ out }).confirm({ ip, vpnHost: hostOption >= 0 ? argv[hostOption + 1] : null });
+      out(r.rollback ? '✓ Подтверждён возврат на прежний VPS.' : '✓ Переезд подтверждён. Начался срок хранения прежнего VPS.');
+      return 0;
+    }
     case 'migrate-status': {
       const m = d.state.get('migration');
+      const pending = d.planned.pendingHandover();
       if (!m) {
         out('Переездов ещё не было');
         return 0;
       }
-      const phases = { start: 'начало', building: 'хостер собирает сервер', ssh: 'жду SSH на новом сервере', prepare: 'подготовка нового сервера', prepared: 'новый сервер готов, жду времени смены', freeze: 'заморозка старого', finish: 'перенос портала и имён', verify: 'проверка из РФ', done: '✓ закончен', failed: '✗ не удался' };
+      const phases = { start: 'начало', building: 'хостер собирает сервер', ssh: 'жду SSH на новом сервере', prepare: 'подготовка нового сервера', prepared: 'новый сервер готов, жду времени смены', freeze: 'заморозка старого', finish: 'перенос портала и имён', verify: 'проверка из РФ', 'awaiting-vpn': 'ждёт контрольного подключения к VPN', done: '✓ закончен', failed: '✗ не удался' };
       out(`Переезд ${m.reason ?? ''}: ${phases[m.phase] ?? m.phase}`);
       out(`Начат: ${msk(m.startedAt)}${m.finishedAt ? `, закончен: ${msk(m.finishedAt)}` : `, обновлён: ${msk(m.updatedAt)}`}`);
       if (m.server) out(`Новый сервер: ${m.server}${m.ip ? `, IP ${m.ip}` : ''}`);
       if (m.error) out(`Ошибка: ${m.error}`);
+      if (pending) {
+        out(`Оба VPS защищены. Новый IP: ${pending.server.ip}, прежний IP: ${pending.previous?.ip ?? 'неизвестен'}.`);
+        out('После проверки VPN: migrate-confirm IP --vpn-ok. Если имя VPN неизвестно диспетчеру, добавьте --vpn-host ИМЯ.');
+      }
       return 0;
     }
     case 'migrate-abandon': {
@@ -551,6 +569,10 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
         return 2;
       }
       const target = await cloud.server(id);
+      if (target && d.planned.protects(name, target)) {
+        out(`Сервер ${target.name} защищён: используется порталом или участвует в переезде.`);
+        return 1;
+      }
       if (!(await cloud.remove(id, { allow: argv.includes('--foreign') ? id : null }))) {
         out(`Сервера ${id} у ${NAMES[name]} нет`);
         return 1;

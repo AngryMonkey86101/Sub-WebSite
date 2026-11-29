@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { msk, schedule } from './schedule.js';
+import { createState } from './state.js';
 
 const rotationAnchor = (state) => state.get('rotation')?.lastAt ?? state.get('startedAt');
 
@@ -9,18 +10,28 @@ function rotationKey(config, state) {
   return [rotationAnchor(state), everyDays, at, overlapHours].join('/');
 }
 
-function createPlannedRotation({ config, state, storage, orders, start, notify, currentIp = () => null, now = Date.now, log = console }) {
+function createPlannedRotation({ config, state, storage, orders, start, notify, currentIp = () => null, now = Date.now, log = console, handover = createState(config.dataDir, 'handover.json') }) {
   const lock = join(config.dataDir, 'migration.lock');
   let running = false;
   const status = () => storage.get('job');
+  const pendingHandover = () => handover.get('pending');
   const samePlan = (job) => job?.key === rotationKey(config, state);
   const needsAttention = () => {
     const job = status();
-    return job?.phase === 'needs-check' && job.anchor === rotationAnchor(state);
+    return Boolean(pendingHandover()) || (job?.phase === 'needs-check' && job.anchor === rotationAnchor(state));
+  };
+  const retirementReady = () => {
+    const active = state.get('rotation')?.server;
+    const monitor = state.get('monitor');
+    return !needsAttention() && !existsSync(lock) && Boolean(active?.ip) && monitor?.status === 'up' &&
+      monitor.ip === active.ip && !monitor.selfOfflineAt && now() - monitor.checkedAt <= 2 * config.checkInterval;
   };
   const timetable = () => {
     const job = status();
-    return schedule({ config, state, now: now(), after: job?.phase === 'failed' && samePlan(job) ? job.at : undefined });
+    const same = samePlan(job);
+    const timing = schedule({ config, state, now: now(), after: job?.phase === 'failed' && same ? job.at : undefined });
+    if (job?.phase === 'retry' && same && job.at === timing.next) return { ...timing, orderAt: job.retryAt, retry: true };
+    return timing;
   };
 
   function launch(stage, job) {
@@ -39,6 +50,10 @@ function createPlannedRotation({ config, state, storage, orders, start, notify, 
 
   function protects(provider, server) {
     if (isServing(provider, server)) return true;
+    const pending = pendingHandover();
+    if (pending && [pending.previous, pending.server].some((item) => item?.id
+      ? item.provider === provider && item.id === server.id
+      : item?.ip && item.ip === server.ip)) return true;
     const job = status();
     const migration = state.get('migration');
     if (existsSync(lock) && migration?.provider === provider && migration.server === server.name) return true;
@@ -47,7 +62,7 @@ function createPlannedRotation({ config, state, storage, orders, start, notify, 
   }
 
   async function tick(result) {
-    if (running || existsSync(lock)) return;
+    if (running || existsSync(lock) || pendingHandover()) return;
     const job = status();
     if (job?.phase === 'preparing' || job?.phase === 'finishing') {
       // После остановки процесса между командами нельзя повторять запрос, который мог выполниться.
@@ -77,14 +92,19 @@ function createPlannedRotation({ config, state, storage, orders, start, notify, 
       }
       return;
     }
+    if (job?.phase === 'retry' && samePlan(job) && now() >= job.at) {
+      storage.set('job', { ...job, phase: 'failed', error: `${job.error}. Окно подготовки закончилось` });
+      await notify(`⚠️ Плановая смена на ${msk(job.at)} пропущена: окно подготовки закончилось. Старый сервер не трогали.`);
+      return;
+    }
     if (!config.rotation.enabled || needsAttention() || result?.status !== 'up' || !config.autoProviders.length) return;
     const timetableNow = timetable();
     if (now() >= timetableNow.orderAt) {
-      launch('prepare', { at: timetableNow.next, anchor: rotationAnchor(state), key: rotationKey(config, state) });
+      launch('prepare', timetableNow.retry ? job : { at: timetableNow.next, anchor: rotationAnchor(state), key: rotationKey(config, state) });
     }
   }
 
-  return { tick, status, timetable, protects, needsAttention };
+  return { tick, status, timetable, protects, needsAttention, pendingHandover, retirementReady };
 }
 
 export { createPlannedRotation, rotationKey };
