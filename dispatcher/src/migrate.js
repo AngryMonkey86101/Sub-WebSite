@@ -9,6 +9,7 @@ import { chooseTariff } from './tariffPick.js';
 import { rotationKey } from './plannedRotation.js';
 import { msk, span } from './schedule.js';
 import { createState, withStateLock } from './state.js';
+import { createHostTrust, sshHostOptions } from './hostTrust.js';
 
 // Переезд на новый сервер (docs/PLAN.md, раздел 15, этапы 5–7). Один и тот же порядок и для
 // переезда по команде, и для плановой смены, и для аварии:
@@ -46,21 +47,23 @@ const dnsPhase = (output) => [...output.matchAll(/^DNS_PHASE (before-request|req
 
 const NAMES = { zomro: 'Zomro', aeza: 'Aeza' };
 
-function createMigration({ config, keys, state, plannedState, handover = createState(config.dataDir, 'handover.json'), clouds = {}, backups, monitor, orders, notify, run, lookup, now = () => Date.now(), wait = sleep, tcp = tcpOpen, out = console.log, cancel = null }) {
+function createMigration({ config, keys, state, plannedState, handover = createState(config.dataDir, 'handover.json'), clouds = {}, backups, monitor, orders, notify, run, lookup, now = () => Date.now(), wait = sleep, tcp = tcpOpen, out = console.log, cancel = null, hostTrust = createHostTrust(config.dataDir, { now }) }) {
   const dir = join(config.dataDir, 'migration');
   const lockFile = join(config.dataDir, 'migration.lock');
-  const knownRoot = join(dir, 'known_hosts_root');
   const started = now();
   let lease = null;
   const elapsed = () => `${Math.max(1, Math.round((now() - started) / MIN))} мин`;
   const say = (line) => out(`[${new Date(now()).toISOString().slice(11, 16)} UTC] ${line}`);
 
   // --- одновременно — только один переезд ---
-  function lock({ newMigration = false } = {}) {
+  function lock({ newMigration = false, resumeSsh = null } = {}) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     withStateLock(config.dataDir, () => {
       if (newMigration && handover.get('pending')) {
         throw new MigrationError('предыдущий переезд ждёт подтверждения: migrate-status');
+      }
+      if (newMigration && (handover.get('ssh')?.operationId ?? null) !== resumeSsh) {
+        throw new MigrationError('уже есть VPS, ожидающий проверки SSH: migrate-status');
       }
       const candidate = { kind: 'migration', owner: randomUUID(), pid: process.pid, at: now() };
       try {
@@ -104,11 +107,17 @@ function createMigration({ config, keys, state, plannedState, handover = createS
   }
 
   // --- новый сервер: root по паролю, заданному при заказе ---
+  function pinnedHost(server) {
+    const pin = hostTrust.verified(server);
+    if (!pin) throw new MigrationError(hostTrust.instruction(server));
+    return pin;
+  }
+
   function rootSsh(server, script, { input = null, timeoutMs = 10 * MIN } = {}) {
+    const pin = pinnedHost(server);
     return run('sshpass', [
       '-e', 'ssh', '-F', '/dev/null',
-      '-o', 'StrictHostKeyChecking=accept-new',
-      '-o', `UserKnownHostsFile=${knownRoot}`,
+      ...sshHostOptions(pin.file),
       '-o', 'PubkeyAuthentication=no',
       '-o', 'ConnectTimeout=20',
       '-o', 'ServerAliveInterval=15',
@@ -193,8 +202,11 @@ function createMigration({ config, keys, state, plannedState, handover = createS
 
   // До старого сервера через новый: ключ диспетчера, который на время переезда лежит у root
   // нового сервера. Сама команда на старом — та же, что напрямую (dispatcher-command.sh).
-  const viaNew = (server) =>
-    `ssh -F /dev/null -i ${keys.sshFile} -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=${knownRoot} -o ConnectTimeout=20 -W %h:%p root@${server.ip}`;
+  const proxyArg = (arg) => /^[a-z0-9@_%/=.:-]+$/i.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'";
+  const viaNew = (server) => [
+    'ssh', '-F', '/dev/null', '-i', keys.sshFile, '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+    ...sshHostOptions(pinnedHost(server).file), '-o', 'ConnectTimeout=20', '-W', '%h:%p', `root@${server.ip}`
+  ].map(proxyArg).join(' ');
 
   // Бэкап и сертификаты — перешифровать разовым ключом: на сервер уходит он, а не ключ диспетчера
   async function reseal(files) {
@@ -276,8 +288,8 @@ function createMigration({ config, keys, state, plannedState, handover = createS
     return seen.ok && seen.ip === ip && (await resolves(vpnHost)) === ip;
   }
 
-  async function verifyBackup(vpnHost, ip) {
-    const pulled = await backups.pull({ targetIp: ip });
+  async function verifyBackup(vpnHost, ip, pin = null) {
+    const pulled = await backups.pull({ targetIp: ip, knownHostFile: pin?.file ?? null });
     if (!pulled.ok) throw new MigrationError(`не получен бэкап с подтверждаемого VPS: ${pulled.error}`);
     if (!(await checkNamesAndPortal(vpnHost, ip))) throw new MigrationError('имена или портал изменились во время получения бэкапа');
   }
@@ -295,11 +307,12 @@ function createMigration({ config, keys, state, plannedState, handover = createS
         throw new MigrationError('проверьте имя VPN и при необходимости укажите его через --vpn-host ИМЯ');
       }
       if (!(await checkNamesAndPortal(vpnHost, ip))) throw new MigrationError('портал и имя VPN не подтвердили нужный VPS');
-      if (pending.backupIp !== ip) {
-        await backups.trustHost();
-        handover.set('pending', { ...pending, vpnHost, backupIp: ip });
+      if (!rollback && !hostTrust.verified(server)) {
+        hostTrust.request(server, now() + 2 * HOUR);
+        throw new MigrationError(hostTrust.instruction(server));
       }
-      await verifyBackup(vpnHost, ip);
+      const pin = rollback ? null : pinnedHost(server);
+      await verifyBackup(vpnHost, ip, pin);
 
       const confirmedAt = now();
       const job = slot == null ? null : plannedState?.get('job');
@@ -316,6 +329,7 @@ function createMigration({ config, keys, state, plannedState, handover = createS
         return { rollback: true };
       }
 
+      await backups.trustHost(pin.publicKey);
       if (previous?.ours && (previous.provider !== server.provider || previous.id !== server.id)) {
         orders.track(previous.name, {
           until: confirmedAt + config.migration.keepOldHours * HOUR,
@@ -411,7 +425,7 @@ function createMigration({ config, keys, state, plannedState, handover = createS
           touch();
           await wait(10000);
         }
-        await settle(server, Math.max(sshDeadline, now() + 10 * MIN));
+        if (hostTrust.verified(server)) await settle(server, Math.max(sshDeadline, now() + 10 * MIN));
         return server;
       } catch (err) {
         preflightDnsFailure ||= !orderStarted && err.code === 'EAI_AGAIN';
@@ -454,12 +468,19 @@ function createMigration({ config, keys, state, plannedState, handover = createS
   // --- переезд ---
   // providers — хостеры по порядку для этого переезда (по умолчанию — все из CLOUD_ORDER);
   // automatic — переезд без вашей команды (смена по расписанию, авария): только хостеры в режиме auto
-  async function migrate({ reason = 'по команде', providers = null, automatic = false, planned = null, allowStaleBackup = false } = {}) {
+  async function migrate({ reason = 'по команде', providers = null, automatic = false, planned = null, allowStaleBackup = false, resumeSsh = null } = {}) {
+    const resume = resumeSsh ? handover.get('ssh') : null;
+    if (resumeSsh) {
+      if (resume?.operationId !== resumeSsh || now() >= resume.expiresAt || !hostTrust.verified(resume.server)) {
+        throw new MigrationError('актуальный VPS с подтверждённым ключом SSH не найден');
+      }
+      ({ reason, providers, automatic, planned, allowStaleBackup } = resume.options);
+    }
     if (allowStaleBackup && (automatic || planned)) throw new MigrationError('старый бэкап можно подтвердить только в ручном переезде');
     only = providers ?? (automatic ? config.autoProviders : null);
     if (automatic && !providerList().length) throw new MigrationError(`Для автоматического переезда нет хостера в режиме auto (сейчас: ${config.providers.map((n) => `${NAMES[n]} — ${config.modes[n]}`).join(', ') || 'ни одного'})`);
     if (!providerList().length) throw new MigrationError('Хостер не настроен: впишите в .env ZOMRO_USER и ZOMRO_PASSWORD или AEZA_API_KEY');
-    lock({ newMigration: true });
+    lock({ newMigration: true, resumeSsh });
     let server = null;
     let frozen = null;
     const freezeAttempts = [];
@@ -476,6 +497,21 @@ function createMigration({ config, keys, state, plannedState, handover = createS
       job = { ...job, ...extra };
       plannedState.set('job', job);
     };
+    async function waitForSsh(server, oldIp) {
+      const expiresAt = Math.min(now() + 2 * HOUR, finishPlanned ? job.expiresAt : planned?.at ?? Infinity);
+      if (!Number.isFinite(expiresAt) || now() >= expiresAt) throw new MigrationError('окно подтверждения SSH закончилось');
+      hostTrust.request(server, expiresAt);
+      orders.track(server.name, { until: expiresAt, purpose: 'migration', provider: server.provider, id: server.id });
+      handover.set('ssh', {
+        operationId: lease.owner, server: identity(server), oldIp, expiresAt,
+        options: { reason, providers, automatic, planned, allowStaleBackup }
+      });
+      phase('awaiting-ssh', { server: server.name, provider: server.provider, serverId: server.id, ip: server.ip });
+      const message = `🔐 ${hostTrust.instruction(server)} Подтверждение ждём до ${msk(expiresAt)}. Переезд продолжится на том же VPS.`;
+      say(message);
+      await notify(message);
+      return { ok: true, awaitingSsh: true };
+    }
     try {
       if (planned) {
         const pending = plannedState?.get('job');
@@ -492,6 +528,9 @@ function createMigration({ config, keys, state, plannedState, handover = createS
       if (!latest && !finishPlanned) throw new MigrationError('На диспетчере нет ни одного бэкапа — переезжать не с чего');
       if (automatic && !finishPlanned) checkRecoveryBackup(latest, false);
       const oldIp = await resolves();
+      if (resume && (oldIp !== resume.oldIp || !providerList().includes(resume.server.provider))) {
+        throw new MigrationError('исходный сервер или список хостеров изменился за время подтверждения SSH');
+      }
       let oldServer = null;
       for (const name of providerList()) {
         if (oldServer || !oldIp) break;
@@ -506,12 +545,19 @@ function createMigration({ config, keys, state, plannedState, handover = createS
       if (finishPlanned) {
         server = await preparedServer(job.server);
         if (server.ip === oldIp) throw new MigrationError('подготовленный VPS уже отвечает за имя портала');
+        if (!hostTrust.verified(server)) return await waitForSsh(server, oldIp);
         await root(server, 'test -s /home/deploy/family-vpn/.prepared', 'проверка подготовленного VPS', { timeoutMs: MIN });
         await notify(`🚚 Плановая смена на ${msk(job.at)}: переключаю портал на подготовленный VPS ${server.name}.`);
       } else {
-        await notify(`🚚 Переезд ${reason}: заказываю новый сервер (${providerList().map((n) => NAMES[n]).join(', затем ')}). Сообщу, когда он будет готов.`);
-        // 1–2. Заказ и подготовка, пока старый сервер работает.
-        server = await orderServer({ planned: Boolean(planned) });
+        if (resume) {
+          server = await preparedServer(resume.server);
+          phase('ssh', { server: server.name, provider: server.provider, serverId: server.id, ip: server.ip });
+          await settle(server, now() + Math.max(config[server.provider].sshTimeout, 10 * MIN));
+        } else {
+          await notify(`🚚 Переезд ${reason}: заказываю новый сервер (${providerList().map((n) => NAMES[n]).join(', затем ')}). Сообщу, когда он будет готов.`);
+          server = await orderServer({ planned: Boolean(planned) });
+        }
+        if (!hostTrust.verified(server)) return await waitForSsh(server, oldIp);
         say(`✓ Сервер готов: ${server.name} у ${NAMES[server.provider]}, IP ${server.ip} (через ${elapsed()})`);
         phase('prepare');
         await bootstrap(server);
@@ -523,10 +569,12 @@ function createMigration({ config, keys, state, plannedState, handover = createS
           orders.track(server.name, { until: expiresAt, purpose: 'migration', provider: server.provider, id: server.id });
           phase('prepared');
           savePlan({ phase: 'prepared', server: identity(server), oldIp, expiresAt });
+          if (resume) handover.set('ssh', null);
           await notify(`✓ VPS ${server.name} подготовлен к плановой смене на ${msk(job.at)}. До переключения портал остаётся на старом VPS.`);
           return { ok: true, prepared: true };
         }
       }
+      if (resume) handover.set('ssh', null);
 
       // 3. заморозка старого — напрямую, иначе через новый сервер
       if (finishPlanned && (await resolves()) !== oldIp) throw new MigrationError('адрес исходного портала изменился перед заморозкой');
@@ -610,9 +658,8 @@ function createMigration({ config, keys, state, plannedState, handover = createS
         if (now() >= verifyDeadline) throw new MigrationError('портал и имя VPN не подтвердили переход на новый VPS из РФ');
         await wait(30000);
       }
-      await backups.trustHost();
       saveHandover({ dnsState: 'verified', backupIp: server.ip });
-      await verifyBackup(vpnHost, server.ip);
+      await verifyBackup(vpnHost, server.ip, pinnedHost(server));
       phase('awaiting-vpn');
       if (finishPlanned) savePlan({ phase: 'awaiting-vpn' });
       const confirmation = `Портал и бэкап проверены. Подключитесь к VPN контрольным ключом и подтвердите: node src/cli.js migrate-confirm ${server.ip} --vpn-ok. Прежний VPS сохранён.`;
@@ -621,6 +668,8 @@ function createMigration({ config, keys, state, plannedState, handover = createS
       return { ok: true, server, reachable: true, awaitingConfirmation: true };
     } catch (err) {
       if (!withStateLock(config.dataDir, ownsLock)) throw err;
+      if (handover.get('ssh')?.operationId === lease.owner) throw err;
+      if (resume) handover.set('ssh', null);
       if (planned && !job) throw err;
       const message = err.message;
       say(`✗ ${message}`);

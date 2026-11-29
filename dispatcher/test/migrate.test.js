@@ -14,6 +14,7 @@ import { createOrders } from '../src/orders.js';
 import { createMigration } from '../src/migrate.js';
 import { createPlannedRotation, rotationKey } from '../src/plannedRotation.js';
 import { ZomroError } from '../src/zomro.js';
+import { createHostTrust } from '../src/hostTrust.js';
 import { run as realRun } from '../src/run.js';
 import { createTar } from '../../server/src/tar.js';
 
@@ -42,7 +43,7 @@ const open = (keyText, data) => {
 
 // ssh(script) — подмена ответа ssh на новом сервере (вернуть undefined — обычный ответ)
 // soldout — тарифы, которые нельзя заказать (у облака появляются tariffs и check)
-async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', failAt = null, ssh = null, soldout = null, fakeAge = false, vpnSynced = true, backupAge = 0 } = {}) {
+async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', failAt = null, ssh = null, soldout = null, fakeAge = false, vpnSynced = true, backupAge = 0, requireApproval = false } = {}) {
   const dataDir = join(dir, name);
   const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u@example.com', ZOMRO_PASSWORD: 'p' });
   mkdirSync(dataDir);
@@ -147,8 +148,9 @@ async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', f
     return { code: 0, stdout: Buffer.from(/git -C/.test(script) ? 'abc1234 последний коммит\n' : ''), stderr: '' };
   };
   const lookup = async (host) => ({ address: namesMoved && (host === config.portalHost || vpnSynced) ? NEW_IP : OLD_IP });
-  const createWorker = () => createMigration({ config, keys, state, plannedState, clouds: { zomro: cloud }, backups, monitor, orders, notify: async (t) => log.notes.push(t), run, lookup, now, wait, tcp: async () => true, out: (l) => log.out.push(l) });
-  return { config, keys, state, plannedState, handover, orders, log, cloud, backups, monitor, migration: createWorker(), createWorker, dataDir, plainLatest, plainFinal, now, wait };
+  const makeTrust = () => requireApproval ? createHostTrust(dataDir, { now }) : { verified: () => ({ file: 'verified-host', publicKey: 'fixture' }) };
+  const createWorker = () => createMigration({ config, keys, state, plannedState, clouds: { zomro: cloud }, backups, monitor, orders, notify: async (t) => log.notes.push(t), run, lookup, now, wait, tcp: async () => true, out: (l) => log.out.push(l), hostTrust: makeTrust() });
+  return { config, keys, state, plannedState, handover, orders, log, cloud, backups, monitor, migration: createWorker(), createWorker, makeTrust, dataDir, plainLatest, plainFinal, now, wait };
 }
 
 // загрузки на новый сервер по порядку: имя файла → содержимое
@@ -191,6 +193,53 @@ test('расписание: отдельная подготовка, затем 
   assert.equal(w.plannedState.get('job').phase, 'done');
   assert.equal(w.state.get('rotation').server.id, '7300001');
   assert.deepEqual(w.orders.list().map(({ id, purpose }) => [id, purpose]), [['7269056', 'old']]);
+});
+
+test('проверка SSH: переезд ждёт открытый ключ, после перезапуска продолжает существующий заказ', async () => {
+  const w = await world('ssh-approval', { fakeAge: true, requireApproval: true });
+  const result = await w.migration.migrate();
+  assert.equal(result.awaitingSsh, true);
+  const waiting = w.handover.get('ssh');
+  assert.equal(waiting.server.id, '7300001');
+  assert.equal(w.state.get('migration').phase, 'awaiting-ssh');
+  assert.equal(existsSync(join(w.dataDir, 'migration.lock')), false);
+  assert.deepEqual(w.log.root, []);
+  assert.deepEqual(w.log.freezes, []);
+  await assert.rejects(w.createWorker().migrate(), /ожидающий проверки SSH/);
+  await assert.rejects(w.createWorker().migrate({ resumeSsh: waiting.operationId }), /актуальный VPS/);
+
+  const data = Buffer.concat([Buffer.from('0000000b7373682d6564323535313900000020', 'hex'), Buffer.alloc(32, 7)]);
+  const hostKey = `ssh-ed25519 ${data.toString('base64')}`;
+  w.makeTrust().approve('zomro', '7300001', hostKey);
+  const restarted = createPlannedRotation({
+    config: w.config, state: w.state, storage: w.plannedState, orders: w.orders, now: w.now,
+    start: async ({ operationId }) => w.createWorker().migrate({ resumeSsh: operationId })
+  });
+  await restarted.tick({ status: 'up' });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(w.log.orders.length, 1);
+  assert.equal(w.handover.get('ssh'), null);
+  assert.equal(w.state.get('migration').phase, 'awaiting-vpn');
+  assert.match(readFileSync(join(w.dataDir, 'host-keys', 'zomro-7300001'), 'utf8'), /^203\.0\.113\.9 ssh-ed25519 /);
+  assert.ok(w.log.root.every(({ args }) => args.includes('StrictHostKeyChecking=yes') && args.includes('HostKeyAlgorithms=ssh-ed25519')));
+});
+
+test('проверка SSH: плановая смена сохраняет слот и готовит тот же VPS после подтверждения', async () => {
+  const w = await world('scheduled-ssh-approval', { fakeAge: true, requireApproval: true });
+  const at = w.now() + 20 * 3600000;
+  w.state.set('startedAt', w.now());
+  w.plannedState.set('job', { at, anchor: w.now(), key: rotationKey(w.config, w.state), phase: 'preparing' });
+  const result = await w.migration.migrate({ automatic: true, planned: { stage: 'prepare', at } });
+  assert.equal(result.awaitingSsh, true);
+  const waiting = w.handover.get('ssh');
+  const blob = Buffer.concat([Buffer.from('0000000b7373682d6564323535313900000020', 'hex'), Buffer.alloc(32, 8)]);
+  w.makeTrust().approve('zomro', waiting.server.id, `ssh-ed25519 ${blob.toString('base64')}`);
+  assert.equal((await w.createWorker().migrate({ resumeSsh: waiting.operationId })).prepared, true);
+  assert.equal(w.plannedState.get('job').phase, 'prepared');
+  assert.equal(w.plannedState.get('job').at, at);
+  assert.equal(w.log.orders.length, 1);
+  assert.deepEqual(w.log.freezes, []);
 });
 
 test('расписание: при потерянном ответе хостера запись заказа сохраняется для уборки', async () => {

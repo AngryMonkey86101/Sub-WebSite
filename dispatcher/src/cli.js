@@ -46,6 +46,7 @@ const HELP = `Команды:
               хостера, иначе по очереди CLOUD_ORDER, включая хостеров «по запросу») (заказ, сборка, перенос) — часы; запускать
               в фоне (меню, пункт «Переезд сейчас»)
   migrate-status  как идёт или чем закончился последний переезд
+  ssh-approve ХОСТЕР ID "ssh-ed25519 КЛЮЧ"  подтвердить открытый ключ из консоли хостера
   migrate-confirm IP --vpn-ok [--vpn-host ИМЯ]  подтвердить проверенный VPN после переезда или отката
   migrate-abandon  после перезапуска диспетчера: прерванный переезд — снять его замок и записать
               «не удался» (меню, «Перезапустить диспетчер»). Заказанный сервер — в учёте заказов
@@ -258,6 +259,16 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
     case 'cancel-wait': {
       // просьба ждущему процессу (переезд или пробный заказ в фоне) — см. cancel.js
       const mode = argv.includes('--all') ? 'abort' : 'skip';
+      const ssh = d.planned.pendingSsh();
+      if (ssh) {
+        if (mode !== 'abort') {
+          out('Переезд ждёт подтверждения SSH. Чтобы отменить заказ: cancel-wait --all.');
+          return 1;
+        }
+        const cleared = d.planned.clearSshWait(ssh, 'ожидание ключа SSH отменено оператором');
+        out(cleared ? `✓ Переезд отменён. VPS ${ssh.server.id} оставлен в учёте для уборки.` : 'Состояние переезда изменилось. Проверьте migrate-status.');
+        return cleared ? 0 : 1;
+      }
       const m = d.state.get('migration');
       const building = ['building', 'ssh'].includes(m?.phase) && Date.now() - (m.updatedAt ?? 0) < 8 * 3600000;
       if (m && ['prepare', 'freeze', 'finish', 'verify'].includes(m.phase) && Date.now() - (m.updatedAt ?? 0) < 8 * 3600000) {
@@ -331,6 +342,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
     case 'schedule': {
       const s = d.planned.timetable();
       const job = d.planned.status();
+      const ssh = d.planned.pendingSsh();
       const auto = config.autoProviders.map((n) => NAMES[n]).join(' → ') || 'нет';
       const manual = config.providers.filter((n) => config.modes[n] === 'manual').map((n) => NAMES[n]);
       if (!s.enabled) {
@@ -342,6 +354,10 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       out(`Плановая смена: каждые ${s.everyDays} дн. в ${s.at} МСК, новый сервер заказывается за ${s.overlapHours} ч`);
       out(`Хостеры для смены: ${auto}${manual.length ? `; только по запросу: ${manual.join(', ')}` : ''}`);
       out(`Последняя смена: ${s.lastAt ? `${msk(s.lastAt)} — ${ago(Date.now() - s.lastAt)}` : 'ещё не было'}`);
+      if (ssh) {
+        out(`VPS ${ssh.server.id} (${ssh.server.ip}) ожидает подтверждения SSH до ${msk(ssh.expiresAt)}. Подробности в migrate-status.`);
+        return 0;
+      }
       if (job?.phase === 'preparing' || job?.phase === 'prepared' || job?.phase === 'finishing') {
         const phases = { preparing: 'заказ и подготовка', prepared: 'новый VPS готов', finishing: 'переключение на новый VPS' };
         out(`Плановая смена на ${msk(job.at)}: ${phases[job.phase]}`);
@@ -471,6 +487,13 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       }
       const planned = argv.indexOf('--planned');
       const e = argv.indexOf('--emergency');
+      const resume = argv.indexOf('--resume-ssh');
+      if (resume >= 0) {
+        const operationId = argv[resume + 1];
+        if (!operationId) return 2;
+        const r = await d.migration({ out }).migrate({ resumeSsh: operationId });
+        return r.ok ? 0 : 1;
+      }
       const allowStaleBackup = argv.includes('--allow-stale-backup');
       if (allowStaleBackup && (planned >= 0 || e >= 0)) {
         out('--allow-stale-backup применяется только к ручному переезду.');
@@ -498,6 +521,12 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       });
       return r.ok ? 0 : 1;
     }
+    case 'ssh-approve': {
+      const [, provider, id, ...key] = argv;
+      const verified = d.hostTrust.approve(provider, id, key.join(' '));
+      out(`✓ Ключ VPS ${verified.server.id} (${verified.server.ip}) подтверждён, ${verified.fingerprint}.`);
+      return 0;
+    }
     case 'migrate-confirm': {
       const [, ip] = argv;
       const hostOption = argv.indexOf('--vpn-host');
@@ -511,16 +540,21 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
     }
     case 'migrate-status': {
       const m = d.state.get('migration');
+      const ssh = d.planned.pendingSsh();
       const pending = d.planned.pendingHandover();
       if (!m) {
         out('Переездов ещё не было');
         return 0;
       }
-      const phases = { start: 'начало', building: 'хостер собирает сервер', ssh: 'жду SSH на новом сервере', prepare: 'подготовка нового сервера', prepared: 'новый сервер готов, жду времени смены', freeze: 'заморозка старого', finish: 'перенос портала и имён', verify: 'проверка из РФ', 'awaiting-vpn': 'ждёт контрольного подключения к VPN', done: '✓ закончен', failed: '✗ не удался' };
+      const phases = { start: 'начало', building: 'хостер собирает сервер', ssh: 'жду SSH на новом сервере', 'awaiting-ssh': 'ждёт подтверждения ключа SSH', prepare: 'подготовка нового сервера', prepared: 'новый сервер готов, жду времени смены', freeze: 'заморозка старого', finish: 'перенос портала и имён', verify: 'проверка из РФ', 'awaiting-vpn': 'ждёт контрольного подключения к VPN', done: '✓ закончен', failed: '✗ не удался' };
       out(`Переезд ${m.reason ?? ''}: ${phases[m.phase] ?? m.phase}`);
       out(`Начат: ${msk(m.startedAt)}${m.finishedAt ? `, закончен: ${msk(m.finishedAt)}` : `, обновлён: ${msk(m.updatedAt)}`}`);
       if (m.server) out(`Новый сервер: ${m.server}${m.ip ? `, IP ${m.ip}` : ''}`);
       if (m.error) out(`Ошибка: ${m.error}`);
+      if (ssh) {
+        out(d.hostTrust.verified(ssh.server) ? 'Ключ SSH подтверждён. Диспетчер продолжит переезд на этом VPS.' : d.hostTrust.instruction(ssh.server));
+        out(`Окно ожидания до ${msk(ssh.expiresAt)}.`);
+      }
       if (pending) {
         out(`Оба VPS защищены. Новый IP: ${pending.server.ip}, прежний IP: ${pending.previous?.ip ?? 'неизвестен'}.`);
         const dns = { 'before-request': 'запрос ещё не отправлен', unknown: 'итог неизвестен', requested: 'запрос начат', accepted: 'обновление принято', verified: 'оба имени проверены' };
@@ -603,7 +637,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
         out(`Пробный заказ: сервер у ${NAMES[name]} будет заказан по выбранному тарифу, проверен и сразу удалён.\nСтоит несколько центов с баланса. Если уверены: ${command} --yes${command === 'cloud-test' ? ' [--provider aeza]' : ''}`);
         return 2;
       }
-      const r = await zomroTest({ cloud, run: d.run, notify: d.notify, orders: d.orders, cancel: d.cancel, out, buildTimeoutMs: settings.buildTimeout, sshTimeoutMs: settings.sshTimeout });
+      const r = await zomroTest({ cloud, run: d.run, notify: d.notify, hostTrust: d.hostTrust, orders: d.orders, cancel: d.cancel, out, buildTimeoutMs: settings.buildTimeout, sshTimeoutMs: settings.sshTimeout });
       await d.notify(r.ok ? `Пробный заказ у ${NAMES[name]} прошёл: сервер заказан, активирован, вход по паролю работает, сервер удалён.` : `⚠️ Пробный заказ у ${NAMES[name]}: сервер удалён не до конца — проверьте кабинет.`);
       return r.ok ? 0 : 1;
     }

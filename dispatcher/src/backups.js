@@ -2,6 +2,7 @@ import { mkdirSync, readdirSync, rmSync, writeFileSync, renameSync, statSync } f
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { run as defaultRun } from './run.js';
+import { parseHostKey, sshHostOptions } from './hostTrust.js';
 
 // Свежий бэкап с сервера VPN раз в час (docs/PLAN.md, раздел 15, этап 2). Нужен для переезда:
 // с заблокированного сервера из РФ бэкап уже не забрать, поэтому он должен лежать здесь заранее.
@@ -69,23 +70,23 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
   const knownHosts = join(config.dataDir, 'known_hosts');
   const hostKeyName = config.ssh.port === 22 ? config.portalHost : `[${config.portalHost}]:${config.ssh.port}`;
   let running = null;
-  let runningIp = null;
+  let runningRoute = null;
 
   // proxy — ProxyCommand: до сервера через другой (при переезде — через новый сервер: из РФ
   // старый уже может быть заблокирован, а из-за рубежа он доступен)
-  const sshArgs = (command = null, { proxy = null, targetIp = null } = {}) => [
+  const sshArgs = (command = null, { proxy = null, targetIp = null, knownHostFile = null } = {}) => [
     '-F', '/dev/null',
     '-i', keys.sshFile,
     '-p', String(config.ssh.port),
     '-o', 'BatchMode=yes',
     '-o', 'IdentitiesOnly=yes',
-    '-o', `UserKnownHostsFile=${knownHosts}`,
-    // первый вход запоминает ключ сервера; если он потом сменится — ssh откажет (trust-host)
-    '-o', 'StrictHostKeyChecking=accept-new',
+    ...(knownHostFile ? sshHostOptions(knownHostFile) : [
+      '-o', `UserKnownHostsFile=${knownHosts}`, '-o', 'StrictHostKeyChecking=accept-new'
+    ]),
     '-o', 'ConnectTimeout=20',
     '-o', 'ServerAliveInterval=15',
     ...(proxy ? ['-o', `ProxyCommand=${proxy}`] : []),
-    ...(targetIp ? ['-o', `HostKeyAlias=${hostKeyName}`] : []),
+    ...(targetIp ? ['-o', `HostKeyAlias=${knownHostFile ? targetIp : hostKeyName}`] : []),
     `${config.ssh.user}@${targetIp ?? config.portalHost}`,
     // на сервере ключ диспетчера всё равно выполнит только dispatcher-command.sh; команда — просьба ему
     ...(command ? [command] : [])
@@ -130,13 +131,14 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
     return file ? { file: join(dir, file), size: statSync(join(dir, file)).size, createdAt: backupCreatedAt(file) } : null;
   }
 
-  async function pull({ targetIp = null } = {}) {
-    while (running && runningIp !== targetIp) await running;
-    runningIp = targetIp;
+  async function pull({ targetIp = null, knownHostFile = null } = {}) {
+    const route = JSON.stringify([targetIp, knownHostFile]);
+    while (running && runningRoute !== route) await running;
+    runningRoute = route;
     running ??= (async () => {
       const time = now();
       try {
-        const res = await run('ssh', sshArgs(null, { targetIp }), { timeoutMs: 5 * 60000 });
+        const res = await run('ssh', sshArgs(null, { targetIp, knownHostFile }), { timeoutMs: 5 * 60000 });
         if (res.code !== 0) throw new Error(sshReason(res, config.portalHost));
         await verify(res.stdout);
         const name = `family-vpn-${stamp(time)}.tar.gz.age`;
@@ -260,7 +262,14 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
   }
 
   // Забыть ключ сервера SSH — после переезда на новый сервер
-  async function trustHost() {
+  async function trustHost(publicKey = null) {
+    if (publicKey) {
+      const key = parseHostKey(publicKey).publicKey;
+      const tmp = `${knownHosts}.${process.pid}.tmp`;
+      writeFileSync(tmp, `${hostKeyName} ${key}\n`, { mode: 0o600 });
+      renameSync(tmp, knownHosts);
+      return true;
+    }
     const res = await run('ssh-keygen', ['-R', hostKeyName, '-f', knownHosts]);
     return res.code === 0;
   }

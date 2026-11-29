@@ -446,8 +446,9 @@ mkdir -p ~/restore && age -d -i ~/backup-key.txt family-vpn-2026-11-01.tar.gz.ag
 
 ### Переезд с Windows одним скриптом
 
-То же самое, но без ручных команд на сервере. Скрипт спросит только:
+Скрипт спросит:
 - IP нового сервера;
+- открытый ключ SSH этого VPS из консоли хостера;
 - один раз пароль root;
 - закрытый ключ age.
 
@@ -466,6 +467,7 @@ mkdir -p ~/restore && age -d -i ~/backup-key.txt family-vpn-2026-11-01.tar.gz.ag
 
 Скрипт:
 - **находит бэкап** — самый свежий `family-vpn-*.tar.gz.age` в «Загрузках» или на рабочем столе. Если не найдёт, предложит перетащить файл в окно;
+- **проверяет ключ SSH нового VPS** — в консоли хостера выполните `cat /etc/ssh/ssh_host_ed25519_key.pub` и вставьте строку в скрипт. При несовпадении SSH остановится до ввода пароля и копирования бэкапа;
 - **настраивает вход по ключу** `~\.ssh\family-vpn`, поэтому пароль спрашивается один раз;
 - **копирует бэкап и скачивает репозиторий** на сервер;
 - **запускает `restore.sh --yes`** — имена DuckDNS переезжают без вопроса.
@@ -583,7 +585,7 @@ npm start       # портал на http://localhost:8080
 | `scripts/monitor.mjs` | Внешняя проверка доступности (запускается в GitHub Actions) |
 | `src/backup.js`, `src/tar.js` | Бэкап: архив, шифрование age, отправка в Telegram |
 | `scripts/restore.sh` | Переезд на новый VPS из бэкапа и учения (`--drill`, `--yes`) |
-| `scripts/windows/migrate.ps1`, `migrate.cmd` | Переезд с компьютера на Windows: спрашивает только IP и ключ age |
+| `scripts/windows/migrate.ps1`, `migrate.cmd` | Переезд с Windows с проверкой SSH-ключа нового VPS |
 | `scripts/install-reboot.sh`, `src/reboot.js` | Перезагрузка сервера по команде из бота и админки |
 | `src/static/` | Стили, скрипт кнопок, иконки ярлыка (`scripts/generate-icons.py`, нужен Pillow) |
 | `src/cli.js` | Команды админа |
