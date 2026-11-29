@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, verify } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
@@ -125,6 +125,19 @@ test('бэкап при незавершённой операции не отп�
   db.prepare('INSERT INTO vpn_changes (started_at) VALUES (?)').run(Date.now());
   await assert.rejects(backup.run(), /незавершённая операция с VPN-ключами/);
   assert.equal(sent.length, 0);
+});
+
+test('бэкап подписан ключом портала, закрытый ключ остаётся вне архива', async (t) => {
+  const pair = generateKeyPairSync('ed25519');
+  const secret = pair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+  const { db, backup } = setup({ envExtra: { BACKUP_SIGNING_KEY: secret }, encrypt: async (data) => data });
+  t.after(() => db.close());
+  const { data } = await backup.createArchive();
+  const out = unpack(data);
+  const manifest = readFileSync(join(out, 'manifest.json'));
+  assert.equal(verify(null, manifest, pair.publicKey, readFileSync(join(out, 'manifest.sig'))), true);
+  assert.equal(JSON.parse(manifest).portalHost, 'm2pr7x.duckdns.org');
+  assert.ok(!gunzipSync(data).includes(secret));
 });
 
 test('бэкап: расшифровывается закрытым ключом age и содержит всё для переезда', { skip: !HAS_AGE && 'нет программы age' }, async () => {

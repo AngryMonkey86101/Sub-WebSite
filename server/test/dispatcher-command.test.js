@@ -111,6 +111,8 @@ test('dispatcher-command.sh: без ключей age в .env — freeze не о�
   assert.equal(res.status, 1);
   assert.match(res.stderr, /нет ключей age/);
   assert.ok(!res.stdout.toString().includes('CADDY-CERTS'));
+  assert.ok(!existsSync(join(t.app, '.frozen')));
+  assert.ok(!t.log().includes('compose --ansi never stop portal caddy'));
 });
 
 test('dispatcher-command.sh: notify — сообщение админу через бота портала, не больше 4 КБ', () => {

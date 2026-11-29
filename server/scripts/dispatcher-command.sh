@@ -116,6 +116,7 @@ case "$COMMAND" in
     backup
     ;;
   freeze)
+    [ -n "$(setting BACKUP_AGE_RECIPIENT)" ] || die "В .env нет ключей age (BACKUP_AGE_RECIPIENT)"
     # сначала остановить — после финального бэкапа портал уже ничего не запишет
     touch "$MARK"
     compose stop portal caddy >/dev/null 2>&1
