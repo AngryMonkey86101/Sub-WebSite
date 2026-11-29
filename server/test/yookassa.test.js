@@ -74,7 +74,7 @@ function fakeYooKassa() {
       };
       payments.set(id, payment);
       byKey.set(key, id);
-      return json(200, payment);
+      return json(200, state.paymentResponse ? await state.paymentResponse(payment) : payment);
     }
     if (init.method === 'POST' && pathname === '/v3/refunds') {
       const key = init.headers['Idempotence-Key'];
@@ -122,17 +122,18 @@ function setup() {
   const delivered = [];
   const notify = plainNotify(notes);
   const portal = createPortal({ db, config, amnezia, notify, now });
-  const shop = createShop({
+  const makeShop = (url = 'https://t.me/family_vpn_bot') => createShop({
     db,
     config,
     portal,
     yookassa: createYooKassa({ settings: config.yookassa, fetch: yk.fetch }),
-    returnUrl: () => 'https://t.me/family_vpn_bot',
+    returnUrl: () => url,
     notify,
     deliver: async (chat, screen) => delivered.push({ chat, ...plainScreen(screen) }),
     now,
     log: quiet
   });
+  const shop = makeShop();
   const client = plainClient(createClientBot({ config, shop, now }));
   const admin = plainAdmin(createBotCommands({ portal, config, shop, now }));
   const form = (fields) => new URLSearchParams(fields);
@@ -154,7 +155,7 @@ function setup() {
     await shop.poll();
     return made;
   };
-  return { db, yk, notes, delivered, portal, shop, client, admin, tap, orderOf, paidOrder, now, advance: (ms) => { clock += ms; } };
+  return { db, yk, notes, delivered, portal, shop, makeShop, client, admin, tap, orderOf, paidOrder, now, advance: (ms) => { clock += ms; } };
 }
 
 test('ЮKassa: настройки — оба ключа или ни одного, формат ключей', () => {
@@ -179,13 +180,14 @@ test('ЮKassa: заказ сразу получает платёж и кнопк
 
   // запрос к ЮKassa: сумма, списание сразу, возврат в бота, номер заказа, ключ идемпотентности
   const created = yk.calls.find((c) => c.method === 'POST');
-  assert.equal(created.headers['Idempotence-Key'], `family-vpn-order-${id}`);
+  assert.match(order.payment_key, /^[a-f0-9-]{36}$/);
+  assert.equal(created.headers['Idempotence-Key'], order.payment_key);
   assert.deepEqual(created.body, {
     amount: { value: '500.00', currency: 'RUB' },
     capture: true,
     confirmation: { type: 'redirect', return_url: 'https://t.me/family_vpn_bot' },
     description: `Доступ на 1 месяц, 2 устройства, заказ №${id}`,
-    metadata: { order_id: String(id) }
+    metadata: { order_id: String(id), operation_id: order.payment_key }
   });
   assert.ok(!notes.some((n) => /\/grant/.test(n)), 'админу не нужно ничего подтверждать');
 
@@ -237,12 +239,12 @@ test('ЮKassa: оплата не прошла, сумма не сходится,
   assert.equal(portal.memberByChat('601'), null);
   assert.match(notes.at(-1), new RegExp(`Заказ №${b.id}: оплачено 5\\.00 RUB вместо 500\\.00 RUB`));
 
-  // ЮKassa недоступна при оформлении — заказа нет, покупателю понятный текст, админу причина
+  // Если результат запроса неизвестен, заказ сохраняется и ждёт сверки.
   yk.state.down = true;
   const failed = await tap('602', 'order:1m:2:500');
-  assert.match(failed.text, /Оплата сейчас недоступна/);
-  assert.match(notes.at(-1), /ЮKassa не создала платёж — ЮKassa недоступна \(ETIMEDOUT\)/);
-  assert.equal(shop.pendingOrder('602'), null);
+  assert.match(failed.text, /ЮKassa проверяет состояние платежа/);
+  assert.match(notes.at(-1), /ЮKassa не подтвердила создание платежа — ЮKassa недоступна \(ETIMEDOUT\)/);
+  assert.equal(shop.pendingOrder('602').payment_open, 1);
   // недоступна при проверке — заказ ждёт следующей проверки
   yk.state.down = false;
   const c = await orderOf('603');
@@ -255,6 +257,7 @@ test('ЮKassa: оплата не прошла, сумма не сходится,
   yk.state.rejectKeys = true;
   const rejected = await tap('604', 'order:1m:2:500');
   assert.match(rejected.text, /Оплата сейчас недоступна/);
+  assert.equal(shop.pendingOrder('604'), null);
   assert.match(notes.at(-1), /не приняла ключи магазина/);
   assert.ok(notes.every((n) => !n.includes(SECRET)), 'секретный ключ не попадает в сообщения');
   db.close();
@@ -292,7 +295,7 @@ test('ЮKassa: оплачен заказ, который покупатель у
   db.close();
 });
 
-test('ЮKassa: опрос — первый час каждую минуту, потом раз в 10 минут, через 7 дней бросаем', async () => {
+test('ЮKassa: старый платёж переходит на сверку и может подтвердиться позднее', async () => {
   const { db, yk, shop, orderOf, advance } = setup();
   const { order } = await orderOf('800');
   const gets = () => yk.calls.filter((c) => c.method === 'GET').length;
@@ -315,8 +318,104 @@ test('ЮKassa: опрос — первый час каждую минуту, п�
   assert.equal(db.prepare('SELECT status, payment_open FROM orders WHERE id = ?').get(order.id).payment_open, 1);
   advance(5 * DAY);
   await shop.poll();
-  assert.equal(db.prepare('SELECT payment_open, chat FROM orders WHERE id = ?').get(order.id).chat, null, 'через 7 дней — ни опроса, ни чата');
+  const read = () => db.prepare('SELECT status, payment_open, payment_review, chat FROM orders WHERE id = ?').get(order.id);
+  assert.deepEqual({ ...read() }, { status: 'review', payment_open: 1, payment_review: 'overdue', chat: '800' });
+  assert.equal(shop.seats().reserved, 0);
+  yk.succeed(order.payment_id);
+  assert.equal(await shop.paymentNotice(order.payment_id), 'paid');
+  assert.deepEqual({ ...read() }, { status: 'paid', payment_open: 0, payment_review: null, chat: null });
   db.close();
+});
+
+test('ЮKassa: отмена во время оформления скрывает ссылку и сохраняет связь с поздней оплатой', async (t) => {
+  const { db, yk, shop, portal, delivered } = setup();
+  t.after(() => db.close());
+  const started = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  yk.state.paymentResponse = async (payment) => {
+    started.resolve(payment);
+    return reply.promise;
+  };
+
+  const placing = shop.createOrder('820', '1m', 1);
+  const payment = await started.promise;
+  const order = shop.pendingOrder('820');
+  assert.equal(order.payment_open, 1);
+  assert.equal(order.payment_id, null);
+  await assert.rejects(shop.grantOrder(order.id), /ждёт подтверждения ЮKassa/);
+  shop.cancelOrder(order.id, { chat: '820' });
+  reply.resolve(payment);
+  await assert.rejects(placing, /уже отменён/);
+
+  const stored = db.prepare('SELECT payment_id, payment_url, chat FROM orders WHERE id = ?').get(order.id);
+  assert.deepEqual({ ...stored }, { payment_id: payment.id, payment_url: null, chat: '820' });
+  assert.equal(shop.seats().reserved, 1);
+  yk.succeed(payment.id);
+  await Promise.all([shop.poll(), shop.paymentNotice(payment.id)]);
+  assert.equal(portal.memberByChat('820').device_limit, 1);
+  assert.equal(shop.seats().reserved, 0);
+  assert.equal(delivered.filter((item) => /Оплата получена/.test(item.text)).length, 1);
+});
+
+test('ЮKassa: после потери ответа новый экземпляр магазина повторяет тот же запрос', async (t) => {
+  const { db, yk, shop, makeShop, portal } = setup();
+  t.after(() => db.close());
+  yk.state.paymentResponse = () => { throw new TypeError('response lost'); };
+  const { order, paymentUrl } = await shop.createOrder('821', '1m', 1);
+  assert.equal(paymentUrl, null);
+  assert.equal(yk.payments.size, 1);
+  const [payment] = yk.payments.values();
+  yk.succeed(payment.id);
+  delete payment.confirmation;
+
+  await makeShop('https://t.me/renamed_bot').poll();
+  const attempts = yk.calls.filter((call) => call.method === 'POST');
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0], attempts[1]);
+  assert.equal(yk.payments.size, 1);
+  assert.equal(portal.memberByChat('821').device_limit, 1);
+  assert.equal(db.prepare('SELECT status FROM orders WHERE id = ?').get(order.id).status, 'paid');
+});
+
+test('ЮKassa: после срока безопасного повтора создание уходит на сверку', async (t) => {
+  const { db, yk, shop, makeShop, advance } = setup();
+  t.after(() => db.close());
+  yk.state.down = true;
+  const { order } = await shop.createOrder('822', '1m', 1);
+  yk.state.down = false;
+  advance(DAY);
+  await makeShop().poll();
+  const checked = db.prepare('SELECT status, payment_review, payment_key FROM orders WHERE id = ?').get(order.id);
+  assert.deepEqual({ ...checked }, { status: 'review', payment_review: 'creation', payment_key: order.payment_key });
+  assert.equal(yk.calls.filter((call) => call.method === 'POST').length, 1);
+  assert.equal(shop.seats().reserved, 0);
+});
+
+test('ЮKassa: второй покупатель не получает последнее место, а поздняя оплата видна на сверке', async (t) => {
+  const { db, yk, shop, portal, delivered, advance } = setup();
+  t.after(() => db.close());
+  shop.saveSettings(new URLSearchParams({ seats: '1', trial_enabled: '1', trial_days: '1', trial_devices: '1' }));
+  const [first, second] = await Promise.allSettled([
+    shop.createOrder('823', '1m', 1),
+    shop.createOrder('824', '1m', 1)
+  ]);
+  assert.equal(first.status, 'fulfilled');
+  assert.equal(second.status, 'rejected');
+  assert.match(second.reason.message, /Свободных мест/);
+  const { order } = first.value;
+  assert.deepEqual(shop.seats(), { total: 1, used: 0, reserved: 1, free: 0 });
+  await assert.rejects(shop.startTrial('824'), /Свободных мест/);
+
+  advance(8 * DAY);
+  await shop.poll();
+  await shop.startTrial('824');
+  yk.succeed(order.payment_id);
+  assert.equal(await shop.paymentNotice(order.payment_id), 'review');
+  assert.equal(portal.memberByChat('823'), null);
+  assert.equal(shop.seats().used, 1);
+  assert.equal(shop.status().paymentReview[0].payment_review, 'capacity');
+  assert.equal(await shop.paymentNotice(order.payment_id), 'ignored');
+  assert.equal(delivered.filter((item) => /передан администратору/.test(item.text)).length, 1);
 });
 
 test('ЮKassa: HTTP-уведомление — сразу 200, платёж перепроверяется у API', async () => {

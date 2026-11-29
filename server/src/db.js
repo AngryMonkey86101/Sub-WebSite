@@ -139,6 +139,9 @@ const ADDED_COLUMNS = [
   ['orders', 'payment_id', 'TEXT'],
   ['orders', 'payment_url', 'TEXT'],
   ['orders', 'payment_open', 'INTEGER NOT NULL DEFAULT 0'],
+  ['orders', 'payment_key', 'TEXT'],
+  ['orders', 'payment_request', 'TEXT'],
+  ['orders', 'payment_review', 'TEXT'],
   // возвраты по заказу: сколько рублей уже вернули, когда, номер последнего возврата ЮKassa
   ['orders', 'refunded', 'INTEGER NOT NULL DEFAULT 0'],
   ['orders', 'refunded_at', 'INTEGER'],

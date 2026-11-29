@@ -689,6 +689,15 @@ function referralRefundNote(referral) {
 }
 
 const ORDER_STATUS = { paid: 'оплачен', cancelled: 'отменён' };
+const PAYMENT_REVIEW = {
+  amount: 'сумма или валюта не совпадает',
+  buyer: 'оплата подтверждена, требуется найти покупателя',
+  capacity: 'оплата подтверждена, свободных мест нет',
+  creation: 'создание платежа не подтверждено',
+  identity: 'платёж не соответствует заказу',
+  overdue: 'сверка длится больше семи дней',
+  status: 'ответ ЮKassa содержит противоречивый статус'
+};
 
 // Как принимаются деньги: ЮKassa (с адресом для HTTP-уведомлений) или вручную
 function paymentsBlock(payments) {
@@ -722,7 +731,7 @@ function shopPage({ admin, shop, notice, nowMs }) {
         : html`<p>⚪ Продажа <b>закрыта</b>${shop.whyClosed ? html`: ${shop.whyClosed}` : ''}. Покупатели видят «Продажа сейчас закрыта», купленный доступ работает.</p>
       ${shop.whyClosed ? '' : html`<form method="post" action="/admin/shop/open"><button type="submit" class="primary">Открыть продажу</button></form>`}`}
       ${paymentsBlock(shop.payments)}
-      <p class="muted">Места: занято ${shop.seats.used} из ${shop.seats.total} (проданные устройства с действующим сроком; семья не считается).</p>
+      <p class="muted">Места: занято ${shop.seats.used} из ${shop.seats.total}, в резерве ${shop.seats.reserved}, свободно ${shop.seats.free}.</p>
 
       <h2 id="report">Отчёт за 30 дней</h2>
       <p>Оплат: <b>${r.orders}</b> на ${formatRub(r.gross)}${r.refunds.count ? html`, возвратов: ${r.refunds.count} на ${formatRub(r.refunds.sum)}` : ''}. Итого: <b>${formatRub(r.net)}</b>.</p>
@@ -735,17 +744,22 @@ function shopPage({ admin, shop, notice, nowMs }) {
       ${shop.pending.length
         ? html`<ul class="members">${shop.pending.map((order) => html`
         <li>
-          <div class="member-head"><b>${orderLine(order)}</b> <span class="muted">${formatMsk(order.created_at)}${order.renew ? ' · продление' : order.member_id ? ' · ещё устройства' : ' · новый покупатель'}${order.payment_id ? ' · ждёт оплаты в ЮKassa, доступ выдастся сам' : ''}</span></div>
+          <div class="member-head"><b>${orderLine(order)}</b> <span class="muted">${formatMsk(order.created_at)}${order.renew ? ' · продление' : order.member_id ? ' · ещё устройства' : ' · новый покупатель'}${order.payment_open ? ' · ждёт подтверждения ЮKassa' : ''}</span></div>
           <div class="actions">
-            <form method="post" action="/admin/orders/${order.id}/grant" data-confirm="Деньги по заказу №${order.id} пришли? Покупатель получит доступ.">
+            ${order.payment_open ? '' : html`<form method="post" action="/admin/orders/${order.id}/grant" data-confirm="Деньги по заказу №${order.id} пришли? Покупатель получит доступ.">
               <button type="submit" class="primary">Оплачен — выдать доступ</button>
-            </form>
+            </form>`}
             <form method="post" action="/admin/orders/${order.id}/cancel" data-confirm="Отменить заказ №${order.id}?">
               <button type="submit" class="danger">Отменить</button>
             </form>
           </div>
         </li>`)}</ul>`
         : html`<p class="muted">Неоплаченных заказов нет.</p>`}
+
+      ${shop.paymentReview.length ? html`<h2 id="payment-review">Платежи на сверке</h2>
+      <ul class="events">${shop.paymentReview.map((order) => html`
+        <li>Заказ №${order.id} · ${formatRub(order.amount)} · ${PAYMENT_REVIEW[order.payment_review]}${order.payment_id ? html` · платёж <code>${order.payment_id}</code>` : ''}</li>
+      `)}</ul>` : ''}
 
       <h2 id="catalog">Тарифы и цены</h2>
       <p class="muted">Цена в рублях за весь срок. Пустая цена — такой вариант не продаётся. Чтобы убрать срок, очистите в карточке срок и все цены. Новый срок — в пустой карточке внизу. При продлении срок прибавляется к текущему.</p>

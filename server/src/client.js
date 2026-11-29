@@ -150,7 +150,8 @@ function createClientBot({ config, shop, botUsername = () => null, now = () => D
       rows.push([{ text: cabinetUrl ? '🔗 Новая ссылка для браузера' : '🔗 Новая ссылка на кабинет', action: 'relink' }]);
     }
     if (pending) {
-      lines.push('', quote(`🧾 Ждёт оплаты ${b(`заказ №${pending.id}`)}: ${esc(shop.describeOrder(pending))}.`));
+      const status = pending.payment_open && !pending.payment_url ? 'Проверяется платёж по заказу' : 'Ждёт оплаты заказ';
+      lines.push('', quote(`🧾 ${status} ${b(`№${pending.id}`)}: ${esc(shop.describeOrder(pending))}.`));
       if (pending.payment_url) rows.push([{ text: `💳 Оплатить заказ №${pending.id}`, url: pending.payment_url }]);
       rows.push([{ text: `Отменить заказ №${pending.id}`, action: `cancel:${pending.id}` }]);
     }
@@ -275,7 +276,7 @@ function createClientBot({ config, shop, botUsername = () => null, now = () => D
       return { ...screen, text: `⚠️ ${b('Цена изменилась.')}\n\n${screen.text}` };
     }
     const renew = slots ? (target === 'all' ? 'all' : slots[0].id) : null;
-    const { order: created, payInfo, paymentUrl } = await shop.createOrder(chat, key, devices, { renew });
+    const { order: created, payInfo, paymentUrl, online } = await shop.createOrder(chat, key, devices, { renew });
     if (paymentUrl) {
       return {
         text: [
@@ -284,6 +285,12 @@ function createClientBot({ config, shop, botUsername = () => null, now = () => D
           'Оплата — на странице ЮKassa, кнопка ниже. Как только платёж пройдёт, бот сам пришлёт ссылку на личный кабинет — обычно за минуту.'
         ].join('\n'),
         buttons: [[{ text: `💳 Оплатить ${formatRub(created.amount)}`, url: paymentUrl }], [{ text: 'Отменить заказ', action: `cancel:${created.id}` }], BACK]
+      };
+    }
+    if (online) {
+      return {
+        text: `${orderCard(created)}\n\nЮKassa проверяет состояние платежа. Откройте «Мой доступ» через минуту. Если платёж подтвердится, бот пришлёт доступ.`,
+        buttons: [[{ text: '🔑 Мой доступ', action: 'keys' }], BACK]
       };
     }
     return {

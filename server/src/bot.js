@@ -136,8 +136,9 @@ function createBotCommands({ portal, config, watchdog = null, heartbeat = null, 
   function shopStatus() {
     const state = shop.status();
     const lines = [state.openNow ? `🛒 ${b('Продажа открыта')}` : `🛒 ${b('Продажа закрыта')}${state.whyClosed ? `: ${esc(state.whyClosed)}` : ''}`];
-    lines.push(`Места: занято ${state.seats.used} из ${state.seats.total}, свободно ${b(state.seats.free)}`);
+    lines.push(`Места: занято ${state.seats.used} из ${state.seats.total}, в резерве ${state.seats.reserved}, свободно ${b(state.seats.free)}`);
     lines.push(`Покупателей: ${state.clients.length}, ждут оплаты: ${state.pending.length}`);
+    if (state.paymentReview.length) lines.push(`Платежей на сверке: ${state.paymentReview.length}. Подробности в разделе «Продажи».`);
     lines.push(`За 30 дней: ${state.month.orders} оплат на ${b(formatRub(state.month.sum))}`);
     lines.push(`Пробный период: ${state.trial.enabled ? `${state.trial.days} дн., ${state.trial.devices} устр.` : 'выключен'}`);
     lines.push('', i('Тарифы и цены — в админке портала, раздел «Продажи».'));
@@ -149,9 +150,9 @@ function createBotCommands({ portal, config, watchdog = null, heartbeat = null, 
     if (!pending.length) return 'Неоплаченных заказов нет.';
     return [
       b(`🧾 Ждут оплаты: ${pending.length}`),
-      ...pending.map((o) => `${b(`№${o.id}`)} · ${esc(shop.describeOrder(o))} · ${formatMsk(o.created_at)}`),
+      ...pending.map((o) => `${b(`№${o.id}`)} · ${esc(shop.describeOrder(o))} · ${formatMsk(o.created_at)}${o.payment_open ? ' · ЮKassa' : ''}`),
       '',
-      'Оплачен: /grant НОМЕР, отменить: /cancel НОМЕР'
+      'Подтвердить перевод вручную: /grant НОМЕР. Отменить: /cancel НОМЕР'
     ].join('\n');
   }
 
