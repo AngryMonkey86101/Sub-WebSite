@@ -302,6 +302,26 @@ test('продажи: места на сервере — проданные ус
   db.close();
 });
 
+test('продажи: оплаченные и подарочные дни сохраняют административную паузу', async () => {
+  const { db, portal, shop, prices, configure, tap } = setup();
+  prices([[7, 'day', 100, 180, null, null]]);
+  configure();
+  shop.setOpen(true);
+  const orderId = (screen) => Number(screen.text.match(/№(\d+)/)[1]);
+  const chat = '804';
+  const first = await shop.grantOrder(orderId(await tap(chat, 'order:7d:1:100')));
+  const renewal = orderId(await tap(chat, 'rorder:all:7d:100'));
+  await portal.setPaused(first.member.id, true);
+  const paid = await shop.grantOrder(renewal);
+  assert.ok(paid.until > first.until);
+  await shop.gift(first.member.code, 3);
+  const member = portal.memberById(first.member.id);
+  assert.equal(member.status, 'paused');
+  assert.equal(member.pause_reason, 'admin');
+  assert.ok(member.paid_until > paid.until);
+  db.close();
+});
+
 test('продажи: у каждого ключа свой срок — пауза только его, продление включает; подарок дней', async () => {
   const { db, portal, shop, admin, delivered, prices, configure, tap, now, advance } = setup();
   prices([[7, 'day', 100, 180, null, null]]);

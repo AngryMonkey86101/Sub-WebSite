@@ -384,12 +384,16 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
   // reason — почему пауза: admin, expired (конец срока), traffic (лимит трафика; trafficPeriod —
   // за какой период). quiet — без сообщения админу (массовые операции и лимит трафика пишут сами).
   // repair: false — не проверять ключи после возобновления (массовое включение проверит один раз).
-  async function setPaused(memberId, paused, { reason = 'admin', trafficPeriod = null, quiet = false, repair = true } = {}) {
+  async function setPaused(memberId, paused, { reason = 'admin', trafficPeriod = null, quiet = false, repair = true, expectedPauseReason = null } = {}) {
     const member = requireMember(memberId);
     requireRegular(member);
     if (!paused && member.status !== 'paused') throw new PortalError(400, 'Участник не на паузе');
     const status = paused ? 'disabled' : 'active';
-    await serial(async () => {
+    const changed = await serial(async () => {
+      if (!paused && expectedPauseReason !== null) {
+        const current = requireMember(memberId);
+        if (current.status !== 'paused' || current.pause_reason !== expectedPauseReason) return false;
+      }
       // занятые адреса — устройство остаётся выключенным, проверка ключей ниже скажет админу
       const busy = paused ? new Set() : await busyOnResume(member);
       for (const device of q.devicesOf.all(member.id)) {
@@ -402,7 +406,9 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
         }
       }
       q.setPauseState.run(paused ? 'paused' : 'active', paused ? reason : null, paused && reason === 'traffic' ? trafficPeriod : null, member.id);
+      return true;
     });
+    if (!changed) return;
     log(paused ? 'member_paused' : 'member_resumed', member.code, paused && reason !== 'admin' ? reason : null);
     if (!quiet) notify(paused ? `⏸ ${member.code}: доступ приостановлен` : `▶️ ${member.code}: доступ возобновлён`);
     if (paused || !repair) return;

@@ -672,7 +672,6 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     if (!member) {
       ({ member, inviteToken } = portal.createMember({ role: 'client', deviceLimit: devices, telegramChat: String(chat), inTransaction: true }));
     }
-    const wasPaused = member.status === 'paused' && member.pause_reason !== 'traffic';
     const touched = [];
     const existing = renew ? q.slotsOf.all(member.id).filter((slot) => renew.includes(slot.id)) : [];
     for (const slot of existing) {
@@ -688,7 +687,7 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
       touched.push({ ...q.slot.get(id), wasEnded: false });
     }
     q.syncMember.run(member.id);
-    return { member: portal.memberById(member.id), inviteToken, slots: touched, wasPaused };
+    return { member: portal.memberById(member.id), inviteToken, slots: touched };
   }
 
   // Экран покупателю, когда доступ выдан или продлён. Кабинет открывается прямо в Telegram
@@ -708,13 +707,13 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     return { text: lines.join('\n'), buttons: [...cabinet, [{ text: '🔑 Мои ключи', action: 'keys' }]] };
   }
 
-  // После продления: участник на паузе (не по трафику) — возобновить целиком; иначе включить
-  // ключи мест, у которых срок уже кончился
+  // Продление снимает только прежнюю общую паузу по истечению срока.
   async function resumeAfter(result) {
     const { member } = result;
-    if (result.wasPaused) {
+    if (member.status === 'paused') {
+      if (member.pause_reason !== 'expired') return;
       try {
-        await portal.setPaused(member.id, false);
+        await portal.setPaused(member.id, false, { expectedPauseReason: 'expired' });
       } catch (err) {
         notify(`⚠️ ${member.code}: срок продлён, но ключи не включились — ${err.message}. Админка → «Возобновить»`);
       }
