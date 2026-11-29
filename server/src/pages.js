@@ -698,6 +698,13 @@ const PAYMENT_REVIEW = {
   overdue: 'сверка длится больше семи дней',
   status: 'ответ ЮKassa содержит противоречивый статус'
 };
+const REFUND_STATUS = {
+  creating: 'ожидается ответ на запрос',
+  pending: 'ЮKassa обрабатывает возврат',
+  review: 'требуется сверка',
+  succeeded: 'возврат подтверждён',
+  canceled: 'возврат отклонён'
+};
 
 // Как принимаются деньги: ЮKassa (с адресом для HTTP-уведомлений) или вручную
 function paymentsBlock(payments) {
@@ -707,7 +714,7 @@ function paymentsBlock(payments) {
   return html`
       <p>💳 Оплата: <b>ЮKassa${payments.test ? ', тестовый магазин' : ''}</b>. Покупатель платит по кнопке в боте, доступ выдаётся сам, вам приходит «✅ Заказ … оплачен».</p>
       ${payments.test ? html`<p class="warning">Тестовый магазин: настоящие деньги не списываются. Для продаж впишите в .env ключи боевого магазина.</p>` : ''}
-      <p class="muted">Адрес для HTTP-уведомлений (ЮKassa → Интеграция → HTTP-уведомления, события payment.succeeded и payment.canceled): <b>${payments.notifyUrl}</b>. Без уведомлений тоже работает — портал проверяет платежи сам раз в минуту, просто чуть медленнее.</p>`;
+      <p class="muted">Адрес для HTTP-уведомлений (ЮKassa → Интеграция → HTTP-уведомления, события payment.succeeded, payment.canceled и refund.succeeded): <b>${payments.notifyUrl}</b>. Портал также проверяет платежи и возвраты по расписанию.</p>`;
 }
 const ORDER_METHOD = { manual: 'подтверждён вручную', trial: 'пробный период', yookassa: 'оплачен через ЮKassa' };
 
@@ -715,7 +722,9 @@ const ORDER_METHOD = { manual: 'подтверждён вручную', trial: '
 function shopPage({ admin, shop, notice, nowMs }) {
   const rows = [...shop.periods];
   while (rows.length < Math.min(MAX_PERIODS, shop.periods.length + 2)) rows.push({ count: '', unit: 'month', prices: [null, null, null, null] });
-  const saved = notice?.saved ? html`<p class="notice">Сохранено.</p>` : notice?.refunded ? html`<p class="notice">Возврат сделан, покупателю отправлено сообщение.</p>` : '';
+  const saved = notice?.saved ? html`<p class="notice">Сохранено.</p>` : notice?.refunded ? html`<p class="notice">Возврат сделан, покупателю отправлено сообщение.</p>` : notice?.refund_pending ? html`<p class="notice">Запрос возврата сохранён. Состояние операции показано в разделе «Возвраты».</p>` : '';
+  const refundOrders = new Set(shop.refundsInProgress.map((refund) => refund.order_id));
+  const refunds = [...shop.refundsInProgress, ...shop.recentRefunds];
   const r = shop.report;
   return layout({
     title: 'Продажи',
@@ -759,6 +768,11 @@ function shopPage({ admin, shop, notice, nowMs }) {
       ${shop.paymentReview.length ? html`<h2 id="payment-review">Платежи на сверке</h2>
       <ul class="events">${shop.paymentReview.map((order) => html`
         <li>Заказ №${order.id} · ${formatRub(order.amount)} · ${PAYMENT_REVIEW[order.payment_review]}${order.payment_id ? html` · платёж <code>${order.payment_id}</code>` : ''}</li>
+      `)}</ul>` : ''}
+
+      ${refunds.length ? html`<h2 id="refunds">Возвраты</h2>
+      <ul class="events">${refunds.map((refund) => html`
+        <li>Заказ №${refund.order_id} · ${formatRub(refund.amount)} · ${REFUND_STATUS[refund.status]}${refund.reason ? html` (${refund.reason})` : ''}${refund.provider_id ? html` · операция <code>${refund.provider_id}</code>` : ''}</li>
       `)}</ul>` : ''}
 
       <h2 id="catalog">Тарифы и цены</h2>
@@ -851,7 +865,7 @@ function shopPage({ admin, shop, notice, nowMs }) {
         ? html`<ul class="events">${shop.recent.map((order) => html`
         <li>
           <span class="muted">${formatMsk(order.paid_at ?? order.created_at)}</span> ${orderLine(order)} · ${order.status === 'paid' ? ORDER_METHOD[order.method] ?? ORDER_STATUS.paid : ORDER_STATUS[order.status] ?? order.status}${order.code ? html` · <b>${order.code}</b>` : ''}${order.refunded ? html` · <b>возвращено ${formatRub(order.refunded)}</b>` : ''}
-          ${order.status === 'paid' && order.kind === 'paid' && order.refunded < order.amount
+          ${order.status === 'paid' && order.kind === 'paid' && order.refunded < order.amount && !refundOrders.has(order.id)
             ? html`<form method="post" action="/admin/orders/${order.id}/refund" class="inline refund" data-confirm="Вернуть деньги по заказу №${order.id}? Пустая сумма — всё, что ещё не вернули (${order.amount - order.refunded} ₽): срок покупателя уменьшится на срок заказа.${referralRefundNote(order.referral)} Возврат не отменить.">
             <input type="number" name="amount" min="1" max="${order.amount - order.refunded}" placeholder="${order.amount - order.refunded}" aria-label="Сумма возврата, ₽">
             ${order.referral?.used ? html`<label class="check"><input type="checkbox" name="forgive" value="1"> не убавлять срок ${order.referral.code}</label>` : ''}

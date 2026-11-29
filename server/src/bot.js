@@ -186,7 +186,7 @@ function createBotCommands({ portal, config, watchdog = null, heartbeat = null, 
     refundAsked = { orderId: id, amount: preview.amount, at: now() };
     const { order } = preview;
     const lines = [`💸 ${b(`Вернуть ${formatRub(preview.amount)} по заказу №${id}?`)}`, esc(`${order.code ?? 'покупатель удалён'}, ${shop.describeOrder(order)}`), ''];
-    lines.push(preview.viaYooKassa ? 'Деньги вернёт ЮKassa — туда, откуда была оплата.' : 'Заказ оплачен вручную: деньги верните покупателю сами, бот только учтёт возврат.');
+    lines.push(preview.viaYooKassa ? 'Деньги вернёт ЮKassa туда, откуда была оплата. Срок доступа изменится после подтверждения полного возврата.' : 'Заказ оплачен вручную: деньги верните покупателю сами, бот только учтёт возврат.');
     if (preview.newUntil !== null) {
       lines.push(preview.newUntil <= now() ? 'Возврат полный: доступ по заказу закончится сразу, ключи встанут на паузу.' : `Возврат полный: срок ${preview.slots.length === 1 ? 'ключа' : 'ключей'} заказа уменьшится на ${preview.periodLabel} — до ${formatMsk(preview.newUntil)}.`);
     } else if (!preview.full) {
@@ -204,7 +204,8 @@ function createBotCommands({ portal, config, watchdog = null, heartbeat = null, 
     refundAsked = null;
     if (!asked || now() - asked.at > REBOOT_CONFIRM_MS) return 'Подтверждение устарело. Сначала /refund НОМЕР.';
     const result = await shop.refundOrder(asked.orderId, String(asked.amount));
-    const lines = [`💸 ${b(`Заказ №${asked.orderId}: возвращено ${formatRub(result.amount)}`)}${result.pending ? ' (ЮKassa ещё обрабатывает возврат)' : ''}. Покупателю отправлено сообщение.`];
+    if (result.pending) return `💸 ${b(`Заказ №${asked.orderId}: запрошен возврат ${formatRub(result.amount)}.`)} ${result.review ? 'Требуется сверка в разделе «Продажи».' : 'Ожидается подтверждение ЮKassa.'}`;
+    const lines = [`💸 ${b(`Заказ №${asked.orderId}: возвращено ${formatRub(result.amount)}`)}. Покупателю отправлено сообщение.`];
     if (result.newUntil !== null) lines.push(result.newUntil <= now() ? 'Доступ закончен, ключи на паузе.' : `Срок теперь до ${formatMsk(result.newUntil)}.`);
     const ref = result.referral;
     if (ref?.days) lines.push(`${code(ref.code ?? '—')}: срок убавлен на ${ref.days} дн. — скидка за этого друга уже была потрачена.`);

@@ -93,11 +93,28 @@ function createYooKassa({ settings, fetch = globalThis.fetch, api = API }) {
       idempotenceKey: key,
       body: { payment_id: paymentId, amount: { value: `${amount}.00`, currency: 'RUB' }, description: description.slice(0, 250) }
     });
-    if (!refund?.id) throw new YooKassaError('ЮKassa не вернула номер возврата');
-    return { id: refund.id, status: refund.status, cancelReason: refund.cancellation_details?.reason ?? null };
+    return readRefund(refund);
   }
 
-  return { createPayment, getPayment, createRefund };
+  async function getRefund(id) {
+    if (typeof id !== 'string' || !/^[0-9a-zA-Z-]{1,64}$/.test(id)) throw new YooKassaError('Неверный номер возврата');
+    return readRefund(await call('GET', `/refunds/${id}`));
+  }
+
+  function readRefund(refund) {
+    if (typeof refund?.id !== 'string' || !/^[0-9a-zA-Z-]{1,64}$/.test(refund.id)) {
+      throw new YooKassaError('ЮKassa не вернула номер возврата');
+    }
+    return {
+      id: refund.id,
+      paymentId: refund.payment_id,
+      amount: refund.amount,
+      status: refund.status,
+      cancelReason: refund.cancellation_details?.reason ?? null
+    };
+  }
+
+  return { createPayment, getPayment, createRefund, getRefund };
 }
 
 export { createYooKassa, YooKassaError };

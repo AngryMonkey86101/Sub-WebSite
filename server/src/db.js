@@ -62,6 +62,19 @@ const SCHEMA = `
     paid_at INTEGER
   );
   CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
+  CREATE TABLE IF NOT EXISTS refund_operations (
+    id TEXT PRIMARY KEY NOT NULL,
+    order_id INTEGER NOT NULL REFERENCES orders(id),
+    payment_id TEXT NOT NULL,
+    provider_id TEXT UNIQUE,
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    forgive INTEGER NOT NULL CHECK (forgive IN (0, 1)),
+    status TEXT NOT NULL CHECK (status IN ('creating', 'pending', 'succeeded', 'canceled', 'review')),
+    created_at INTEGER NOT NULL,
+    reason TEXT
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS active_refund_order ON refund_operations(order_id)
+    WHERE status IN ('creating', 'pending', 'review');
   CREATE TABLE IF NOT EXISTS trials (
     chat_hash TEXT PRIMARY KEY,
     at INTEGER NOT NULL
@@ -146,7 +159,7 @@ const ADDED_COLUMNS = [
   ['orders', 'refunded', 'INTEGER NOT NULL DEFAULT 0'],
   ['orders', 'refunded_at', 'INTEGER'],
   ['orders', 'refund_id', 'TEXT'],
-  // попытка возврата для ключа идемпотентности: после отказа ЮKassa — следующая
+  // прежний счётчик попыток, оставлен для совместимости с существующими базами
   ['orders', 'refund_attempt', 'INTEGER NOT NULL DEFAULT 0'],
   // трафик ключа (traffic.js): последнее показание счётчика сервера VPN (приём + передача, байт),
   // за какой период накоплено (30 дней; название — дата начала, ГГГГ-ММ-ДД) и сколько за него

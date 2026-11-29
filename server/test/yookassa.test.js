@@ -89,7 +89,12 @@ function fakeYooKassa() {
         ...(state.refundStatus === 'canceled' ? { cancellation_details: { party: 'yoo_money', reason: 'insufficient_funds' } } : {})
       };
       refunds.push({ key, refund, body });
-      return json(200, refund);
+      return json(200, state.refundResponse ? await state.refundResponse(refund) : refund);
+    }
+    const refundMatch = /^\/v3\/refunds\/([\w-]+)$/.exec(pathname);
+    if (init.method === 'GET' && refundMatch) {
+      const known = refunds.find((record) => record.refund.id === refundMatch[1]);
+      return known ? json(200, known.refund) : json(404, { type: 'error', description: 'Refund not found' });
     }
     const match = /^\/v3\/payments\/([\w-]+)$/.exec(pathname);
     if (init.method === 'GET' && match) {
@@ -499,7 +504,8 @@ test('возврат через ЮKassa: подтверждение в боте,
   // остаток — полный: места этого заказа заканчиваются сейчас; ключ на паузе
   assert.match(await admin.run('/refund', [String(id)]), /Вернуть 400 ₽[\s\S]*доступ по заказу закончится сразу/);
   assert.match(await admin.run('/refund_confirm', []), /возвращено 400 ₽[\s\S]*Доступ закончен, ключи на паузе/);
-  assert.equal(yk.refunds[1].key, `family-vpn-refund-${id}-100-400-0`);
+  assert.notEqual(yk.refunds[1].key, yk.refunds[0].key);
+  assert.equal(db.prepare('SELECT id FROM refund_operations WHERE provider_id = ?').get(yk.refunds[1].refund.id).id, yk.refunds[1].key);
   const after = portal.memberByChat('1500');
   assert.equal(after.status, 'active', 'на паузе ключи, а не участник');
   assert.equal(after.paid_until, now());
@@ -540,17 +546,17 @@ test('возврат: продление — срок уменьшается н�
   yk.state.refundStatus = 'canceled';
   await assert.rejects(shop.refundOrder(other.id), /ЮKassa отклонила возврат \(insufficient_funds\)/);
   assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(other.id).refunded, 0);
-  yk.state.refundStatus = 'succeeded';
   yk.state.down = true;
-  await assert.rejects(shop.refundOrder(other.id), /Возврат не сделан: ЮKassa недоступна/);
+  assert.equal((await shop.refundOrder(other.id)).pending, true);
   yk.state.down = false;
   // после отказа — новый ключ идемпотентности, после обрыва связи — тот же
-  const keys = yk.calls.filter((c) => c.pathname === '/v3/refunds').map((c) => c.headers['Idempotence-Key']);
-  assert.deepEqual(keys.slice(-2), [`family-vpn-refund-${other.id}-0-500-0`, `family-vpn-refund-${other.id}-0-500-1`]);
-  // ещё обрабатывается банком — учтён, админ видит пометку
   yk.state.refundStatus = 'pending';
-  assert.match(await admin.run('/refund', [String(other.id)]), /Вернуть 500 ₽/);
-  assert.match(await admin.run('/refund_confirm', []), /ЮKassa ещё обрабатывает возврат/);
+  await shop.poll();
+  const keys = yk.calls.filter((c) => c.pathname === '/v3/refunds').map((c) => c.headers['Idempotence-Key']);
+  assert.notEqual(keys.at(-2), keys.at(-3));
+  assert.equal(keys.at(-1), keys.at(-2));
+  assert.match(await admin.run('/refund', [String(other.id)]), /уже проверяется/);
+  assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(other.id).refunded, 0);
   yk.state.refundStatus = 'succeeded';
 
   // ручная оплата: API не вызывается, админ возвращает сам
@@ -564,6 +570,70 @@ test('возврат: продление — срок уменьшается н�
   assert.equal(yk.refunds.length, calls);
   assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(manual).refunded, 300);
   db.close();
+});
+
+test('возврат: два подтверждения одного заказа одновременно резервируют сумму один раз', async (t) => {
+  const { db, yk, shop, paidOrder } = setup();
+  t.after(() => db.close());
+  const { id } = await paidOrder('1603');
+  const started = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  yk.state.refundResponse = (refund) => {
+    started.resolve(refund);
+    return reply.promise;
+  };
+  const first = shop.refundOrder(id, '80');
+  const refund = await started.promise;
+  await assert.rejects(shop.refundOrder(id, '80'), /уже проверяется/);
+  assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(id).refunded, 0);
+  reply.resolve(refund);
+  assert.equal((await first).pending, false);
+  assert.equal(yk.refunds.length, 1);
+  assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(id).refunded, 80);
+});
+
+test('возврат: отмена сохраняет срок, успешная сверка меняет учёт и доступ один раз', async (t) => {
+  const { db, yk, shop, paidOrder, portal, delivered, now } = setup();
+  t.after(() => db.close());
+  const { id } = await paidOrder('1604', 'order:1m:1:300');
+  const { id: memberId, paid_until: until } = portal.memberByChat('1604');
+  const readRefund = () => db.prepare('SELECT refunded FROM orders WHERE id = ?').get(id).refunded;
+  const readUntil = () => portal.memberById(memberId).paid_until;
+  yk.state.refundStatus = 'pending';
+  assert.equal((await shop.refundOrder(id)).pending, true);
+  const rejected = yk.refunds.at(-1).refund;
+  assert.equal(readRefund(), 0);
+  assert.equal(readUntil(), until);
+  rejected.status = 'canceled';
+  await shop.poll();
+  assert.equal(readRefund(), 0);
+  assert.equal(readUntil(), until);
+  assert.equal(shop.status().refundsInProgress.length, 0);
+
+  const next = await shop.refundOrder(id);
+  assert.equal(next.pending, true);
+  assert.notEqual(next.refundId, rejected.id);
+  assert.equal(await shop.refundNotice(next.refundId), 'pending');
+  assert.equal(readRefund(), 0);
+  yk.refunds.at(-1).refund.status = 'succeeded';
+  await Promise.all([shop.refundNotice(next.refundId), shop.poll()]);
+  assert.equal(readRefund(), 300);
+  assert.equal(readUntil(), now());
+  assert.equal(delivered.filter((item) => /Вам вернули/.test(item.text)).length, 1);
+});
+
+test('возврат: потерянный ответ восстанавливается с тем же ключом после перезапуска', async (t) => {
+  const { db, yk, shop, makeShop, paidOrder } = setup();
+  t.after(() => db.close());
+  const { id } = await paidOrder('1605');
+  yk.state.refundResponse = () => { throw new TypeError('response lost'); };
+  assert.equal((await shop.refundOrder(id, '80')).pending, true);
+  await makeShop().poll();
+  const attempts = yk.calls.filter((c) => c.pathname === '/v3/refunds');
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0], attempts[1]);
+  assert.equal(yk.refunds.length, 1);
+  assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(id).refunded, 80);
 });
 
 test('отчёт о продажах: выручка за вычетом возвратов, тарифы, новые и продления, пробный период, лимит самозанятого', async () => {
@@ -623,8 +693,8 @@ test('админка: отчёт и кнопка «Вернуть деньги»
     assert.match(page, /Отчёт за 30 дней[\s\S]*Оплат: <b>1<\/b> на 500 ₽/);
     assert.match(page, /Доход за 2026 год: 500 ₽ из 2 400 000 ₽/);
     assert.ok(page.includes(`action="/admin/orders/${id}/refund"`));
-    const post = (body) =>
-      fetch(`${base}/admin/orders/${id}/refund`, {
+    const post = (body, orderId = id) =>
+      fetch(`${base}/admin/orders/${orderId}/refund`, {
         method: 'POST',
         headers: { Cookie: cookie, Origin: PUBLIC_URL, 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams(body).toString(),
@@ -640,6 +710,22 @@ test('админка: отчёт и кнопка «Вернуть деньги»
     assert.match(after, /возвращено 500 ₽/);
     assert.ok(!after.includes(`action="/admin/orders/${id}/refund"`), 'вернуть больше нечего');
     assert.equal((await post({})).status, 409);
+
+    const other = await paidOrder('1801');
+    yk.state.refundStatus = 'pending';
+    const queued = await post({ amount: '' }, other.id);
+    assert.equal(queued.headers.get('location'), '/admin/shop?refund_pending=1#refunds');
+    const pending = await (await fetch(`${base}/admin/shop?refund_pending=1`, { headers: { Cookie: cookie } })).text();
+    assert.match(pending, /ЮKassa обрабатывает возврат/);
+    assert.ok(!pending.includes(`action="/admin/orders/${other.id}/refund"`));
+    const refund = yk.refunds.at(-1).refund;
+    const notice = await fetch(`${base}/yookassa/notify`, {
+      method: 'POST',
+      body: JSON.stringify({ type: 'notification', event: 'refund.succeeded', object: { id: refund.id } })
+    });
+    assert.equal(notice.status, 200);
+    assert.ok(yk.calls.some((call) => call.method === 'GET' && call.pathname === `/v3/refunds/${refund.id}`));
+    assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(other.id).refunded, 0);
   } finally {
     server.close();
     db.close();

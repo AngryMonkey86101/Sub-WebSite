@@ -211,15 +211,20 @@ function createApp({
   async function yookassaNotice(req, client) {
     limit(`yookassa:${client}`, 120, MINUTE);
     let id = null;
+    let refund = false;
     try {
       const body = JSON.parse(await readBody(req, 16 * 1024));
-      if (body?.type === 'notification' && typeof body.object?.id === 'string') id = body.object.id;
+      if (body?.type === 'notification' && typeof body.object?.id === 'string') {
+        id = body.object.id;
+        refund = body.event === 'refund.succeeded';
+      }
     } catch (err) {
       if (err instanceof PortalError) throw err;
       id = null;
     }
     if (id && shop) {
-      shop.paymentNotice(id).catch((err) => console.error('Уведомление ЮKassa не обработано:', err?.message));
+      const check = refund ? shop.refundNotice(id) : shop.paymentNotice(id);
+      check.catch((err) => console.error('Уведомление ЮKassa не обработано:', err?.message));
     }
     return { status: 200, json: { ok: true } };
   }
@@ -428,8 +433,8 @@ function createApp({
       if (!shop) throw new PortalError(404, 'Продажи не подключены');
       if (params[1] === 'refund') {
         limit(`refund:${admin.id}`, 20, HOUR);
-        await shop.refundOrder(toId(params[0]), form.get('amount') || null, { forgive: form.get('forgive') === '1' });
-        return redirect('/admin/shop?refunded=1#history');
+        const result = await shop.refundOrder(toId(params[0]), form.get('amount') || null, { forgive: form.get('forgive') === '1' });
+        return redirect(result.pending ? '/admin/shop?refund_pending=1#refunds' : '/admin/shop?refunded=1#history');
       }
       if (params[1] === 'grant') await shop.grantOrder(toId(params[0]));
       else shop.cancelOrder(toId(params[0]));
