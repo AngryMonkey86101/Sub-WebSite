@@ -226,7 +226,7 @@ function createMigration({ config, keys, state, plannedState, handover = createS
   }
 
   async function verifyBackup(vpnHost, ip) {
-    const pulled = await backups.pull();
+    const pulled = await backups.pull({ targetIp: ip });
     if (!pulled.ok) throw new MigrationError(`не получен бэкап с подтверждаемого VPS: ${pulled.error}`);
     if (!(await checkNamesAndPortal(vpnHost, ip))) throw new MigrationError('имена или портал изменились во время получения бэкапа');
   }

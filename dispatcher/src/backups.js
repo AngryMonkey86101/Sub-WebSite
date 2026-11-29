@@ -58,11 +58,13 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
   const dir = join(config.dataDir, 'backups');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const knownHosts = join(config.dataDir, 'known_hosts');
+  const hostKeyName = config.ssh.port === 22 ? config.portalHost : `[${config.portalHost}]:${config.ssh.port}`;
   let running = null;
+  let runningIp = null;
 
   // proxy — ProxyCommand: до сервера через другой (при переезде — через новый сервер: из РФ
   // старый уже может быть заблокирован, а из-за рубежа он доступен)
-  const sshArgs = (command = null, { proxy = null } = {}) => [
+  const sshArgs = (command = null, { proxy = null, targetIp = null } = {}) => [
     '-F', '/dev/null',
     '-i', keys.sshFile,
     '-p', String(config.ssh.port),
@@ -74,7 +76,8 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
     '-o', 'ConnectTimeout=20',
     '-o', 'ServerAliveInterval=15',
     ...(proxy ? ['-o', `ProxyCommand=${proxy}`] : []),
-    `${config.ssh.user}@${config.portalHost}`,
+    ...(targetIp ? ['-o', `HostKeyAlias=${hostKeyName}`] : []),
+    `${config.ssh.user}@${targetIp ?? config.portalHost}`,
     // на сервере ключ диспетчера всё равно выполнит только dispatcher-command.sh; команда — просьба ему
     ...(command ? [command] : [])
   ];
@@ -118,17 +121,20 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
     return file ? { file: join(dir, file), size: statSync(join(dir, file)).size } : null;
   }
 
-  async function pull() {
+  async function pull({ targetIp = null } = {}) {
+    while (running && runningIp !== targetIp) await running;
+    runningIp = targetIp;
     running ??= (async () => {
       const time = now();
       try {
-        const res = await run('ssh', sshArgs(), { timeoutMs: 5 * 60000 });
+        const res = await run('ssh', sshArgs(null, { targetIp }), { timeoutMs: 5 * 60000 });
         if (res.code !== 0) throw new Error(sshReason(res, config.portalHost));
         await verify(res.stdout);
         const name = `family-vpn-${stamp(time)}.tar.gz.age`;
         const file = join(dir, name);
-        writeFileSync(`${file}.tmp`, res.stdout, { mode: 0o600 });
-        renameSync(`${file}.tmp`, file);
+        const temporary = `${file}.${process.pid}.tmp`;
+        writeFileSync(temporary, res.stdout, { mode: 0o600 });
+        renameSync(temporary, file);
         prune();
         const previous = state.get('backup') ?? {};
         state.set('backup', { lastAt: time, size: res.stdout.length, file: name, failedAt: null, error: null, alerted: false });
@@ -239,7 +245,7 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
 
   // Забыть ключ сервера SSH — после переезда на новый сервер
   async function trustHost() {
-    const res = await run('ssh-keygen', ['-R', config.ssh.port === 22 ? config.portalHost : `[${config.portalHost}]:${config.ssh.port}`, '-f', knownHosts]);
+    const res = await run('ssh-keygen', ['-R', hostKeyName, '-f', knownHosts]);
     return res.code === 0;
   }
 

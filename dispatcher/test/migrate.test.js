@@ -64,7 +64,7 @@ async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', f
   writeFileSync(join(dataDir, 'final.age'), archive(plainFinal));
   writeFileSync(join(dataDir, 'caddy.age'), archive(Buffer.from('CADDY-CERTS')));
 
-  const log = { orders: [], notes: [], root: [], removed: [], freezes: [], unfreezes: [], trusted: 0, out: [] };
+  const log = { orders: [], notes: [], root: [], removed: [], freezes: [], unfreezes: [], pulledFrom: [], trusted: 0, out: [] };
   let namesMoved = false;
   const oldServer = { id: '7269056', name: oldOurs ? 'family-vpn-20261111-0100' : 'vless-2', ip: OLD_IP, status: 'active', ours: oldOurs };
   let ordered = null;
@@ -99,7 +99,7 @@ async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', f
     },
     unfreeze: async (options) => { log.unfreezes.push(options); return true; },
     trustHost: async () => { log.trusted += 1; return true; },
-    pull: async () => ({ ok: true })
+    pull: async ({ targetIp }) => { log.pulledFrom.push(targetIp); return { ok: true }; }
   };
   const monitor = {
     probeServer: async () => (namesMoved ? { ok: true, ip: NEW_IP } : probe === 'up' ? { ok: true, ip: OLD_IP } : { ok: false, ip: OLD_IP, reason: 'портал не отвечает (ETIMEDOUT)' })
@@ -180,6 +180,7 @@ test('расписание: отдельная подготовка, затем 
   assert.equal(w.plannedState.get('job').phase, 'awaiting-vpn');
   assert.deepEqual(w.orders.list(), []);
   await w.createWorker().confirm({ ip: NEW_IP });
+  assert.deepEqual(w.log.pulledFrom, [NEW_IP, NEW_IP]);
   assert.equal(w.plannedState.get('job').phase, 'done');
   assert.equal(w.state.get('rotation').server.id, '7300001');
   assert.deepEqual(w.orders.list().map(({ id, purpose }) => [id, purpose]), [['7269056', 'old']]);
