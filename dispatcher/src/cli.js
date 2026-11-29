@@ -466,10 +466,16 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
     }
     case 'migrate': {
       if (!argv.includes('--yes')) {
-        out('Переезд: новый сервер у Zomro, перенос портала, ключей и имён, старый — на удаление.\nZomro собирает сервер долго — переезд может занять часы. Если уверены: migrate --yes');
+        out('Переезд: заказ VPS, перенос портала, ключей и имён. Сборка может занять часы. Если уверены: migrate --yes');
         return 2;
       }
       const planned = argv.indexOf('--planned');
+      const e = argv.indexOf('--emergency');
+      const allowStaleBackup = argv.includes('--allow-stale-backup');
+      if (allowStaleBackup && (planned >= 0 || e >= 0)) {
+        out('--allow-stale-backup применяется только к ручному переезду.');
+        return 2;
+      }
       if (planned >= 0) {
         const [stage, slot] = argv.slice(planned + 1);
         const r = await d.migration({ out }).migrate({ reason: 'по расписанию', automatic: true, planned: { stage, at: Number(slot) } });
@@ -480,13 +486,16 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       const chosen = i >= 0 ? argv[i + 1] : null;
       if (chosen && !d.clouds[chosen]) throw new ConfigError(`${NAMES[chosen] ?? chosen} не настроен`);
       // --emergency МИН — аварийный переезд, запущенный службой (emergency.js): только хостеры auto
-      const e = argv.indexOf('--emergency');
       if (e >= 0) {
         const minutes = Number(argv[e + 1]) || config.emergency.afterMin;
         const r = await d.migration({ out }).migrate({ reason: `аварийный (из РФ сервер недоступен ${minutes} мин)`, automatic: true });
         return r.ok ? 0 : 1;
       }
-      const r = await d.migration({ out }).migrate({ reason: chosen ? `по команде, ${NAMES[chosen]}` : 'по команде', providers: chosen ? [chosen] : null });
+      const r = await d.migration({ out }).migrate({
+        reason: chosen ? `по команде, ${NAMES[chosen]}` : 'по команде',
+        providers: chosen ? [chosen] : null,
+        allowStaleBackup
+      });
       return r.ok ? 0 : 1;
     }
     case 'migrate-confirm': {
@@ -514,19 +523,24 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       if (m.error) out(`Ошибка: ${m.error}`);
       if (pending) {
         out(`Оба VPS защищены. Новый IP: ${pending.server.ip}, прежний IP: ${pending.previous?.ip ?? 'неизвестен'}.`);
+        const dns = { 'before-request': 'запрос ещё не отправлен', unknown: 'итог неизвестен', requested: 'запрос начат', accepted: 'обновление принято', verified: 'оба имени проверены' };
+        if (dns[pending.dnsState]) out(`Смена DNS: ${dns[pending.dnsState]}.`);
         out('После проверки VPN: migrate-confirm IP --vpn-ok. Если имя VPN неизвестно диспетчеру, добавьте --vpn-host ИМЯ.');
       }
       return 0;
     }
     case 'migrate-abandon': {
-      // Переезд идёт в процессе внутри контейнера: перезапуск контейнера его обрывает, а замок
-      // остаётся — и следующий переезд 8 часов не начнётся. Снять замок, записать итог.
+      // При ручном восстановлении снять замок только после остановки процесса.
       const lockFile = join(config.dataDir, 'migration.lock');
       if (!existsSync(lockFile)) {
         out('Прерванного переезда нет');
         return 0;
       }
       const r = abandonMigration({ config, state: d.state }, 'прерван: диспетчер перезапущен');
+      if (!r) {
+        out('Замок занят переездом или выкладкой. Проверьте migrate-status и состояние контейнера.');
+        return 1;
+      }
       out('✓ Замок переезда снят, переезд записан как «не удался»');
       if (r.server) out(`  Заказанный сервер ${r.server} — в учёте заказов.`);
       if (r.frozenRisk) {

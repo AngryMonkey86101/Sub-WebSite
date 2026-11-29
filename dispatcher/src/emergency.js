@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Аварийный переезд (docs/PLAN.md, раздел 15): сервер недоступен из РФ EMERGENCY_AFTER_MIN минут
@@ -21,14 +21,8 @@ const NAMES = { zomro: 'Zomro', aeza: 'Aeza' };
 function createEmergency({ config, state, notify, start, now = () => Date.now(), log = console }) {
   const lockFile = join(config.dataDir, 'migration.lock');
 
-  // идёт переезд: свежий замок (старше 8 часов — упавший переезд, migrate.js его перезапишет)
-  function migrating() {
-    try {
-      return now() - statSync(lockFile).mtimeMs < 8 * HOUR;
-    } catch {
-      return false;
-    }
-  }
+  // Снять замок погибшего процесса может сторож. Сам планировщик ждёт освобождения.
+  const migrating = () => existsSync(lockFile);
 
   // result — итог monitor.tick(). Возвращает, что решено: none, wait, running, retry-later,
   // gave-up, no-provider, started

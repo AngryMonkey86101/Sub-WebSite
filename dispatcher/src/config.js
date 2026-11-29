@@ -95,7 +95,8 @@ function loadConfig(env = process.env) {
     migration: {
       repoUrl: repoUrl,
       repoRef: repoRef,
-      keepOldHours: number('MIGRATE_KEEP_OLD_H', 2, { min: 0, max: 72 })
+      keepOldHours: number('MIGRATE_KEEP_OLD_H', 2, { min: 0, max: 72 }),
+      maxBackupAge: number('MIGRATE_MAX_BACKUP_AGE_MIN', 180, { min: 10, max: 10080 }) * MINUTE
     },
     rotation: {
       // плановая смена по расписанию; 0 — выключена: сервер работает, пока его не заблокируют

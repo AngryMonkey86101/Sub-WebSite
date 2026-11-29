@@ -42,7 +42,7 @@ const open = (keyText, data) => {
 
 // ssh(script) — подмена ответа ssh на новом сервере (вернуть undefined — обычный ответ)
 // soldout — тарифы, которые нельзя заказать (у облака появляются tariffs и check)
-async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', failAt = null, ssh = null, soldout = null, fakeAge = false, vpnSynced = true } = {}) {
+async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', failAt = null, ssh = null, soldout = null, fakeAge = false, vpnSynced = true, backupAge = 0 } = {}) {
   const dataDir = join(dir, name);
   const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u@example.com', ZOMRO_PASSWORD: 'p' });
   mkdirSync(dataDir);
@@ -51,6 +51,7 @@ async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', f
   const plannedState = createState(dataDir, 'planned-rotation.json');
   const handover = createState(dataDir, 'handover.json');
   let clock = Date.UTC(2026, 10, 14, 9, 0);
+  const backupCreatedAt = backupAge === null ? null : clock - backupAge;
   const now = () => clock;
   const wait = async (ms) => { clock += ms; };
   const orders = createOrders(dataDir, { now });
@@ -90,11 +91,16 @@ async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', f
     cloud.check = async ({ list }) => list.map((t) => (soldout.includes(t.pricelist) ? { ...t, can: false, reason: 'распродан' } : { ...t, can: true, os: { id: `os-${t.pricelist}` } }));
   }
   const backups = {
-    latest: () => ({ file: latestFile, size: 1 }),
+    latest: () => ({ file: latestFile, size: 1, createdAt: backupCreatedAt }),
     freeze: async (options) => {
       log.freezes.push(options);
       const via = options.proxy ? 'proxy' : 'direct';
-      if (freeze === 'none' || (freeze === 'proxy' && via === 'direct')) throw new Error('нет связи с сервером по SSH');
+      if (freeze === 'broken-archive') throw new Error('не читается финальный бэкап');
+      if (freeze === 'none' || (freeze === 'proxy' && via === 'direct')) {
+        const err = new Error('нет связи с сервером по SSH');
+        err.beforeCommand = true;
+        throw err;
+      }
       return { backup: join(dataDir, 'final.age'), caddy: join(dataDir, 'caddy.age') };
     },
     unfreeze: async (options) => { log.unfreezes.push(options); return true; },
@@ -134,8 +140,9 @@ async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', f
       }
       if (failAt === 'finish6') return { code: 1, stdout: Buffer.alloc(0), stderr: '✗ Остановка на шаге «6/7 Прежние ключи сервера VPN»' };
       namesMoved = true;
-      if (failAt === 'finish7') return { code: 1, stdout: Buffer.alloc(0), stderr: '✗ Остановка на шаге «7/7 Имена DuckDNS и HTTPS»: Bind for 0.0.0.0:443 failed' };
-      return { code: 0, stdout: Buffer.from('▶ 7/7 Имена DuckDNS и HTTPS\nDNS_NAMES proxyizi.duckdns.org vpn-fixture.duckdns.org\n  ✓ Имена ведут сюда\n'), stderr: '' };
+      const dns = 'DNS_NAMES proxyizi.duckdns.org vpn-fixture.duckdns.org\nDNS_PHASE accepted\n';
+      if (failAt === 'finish7') return { code: 1, stdout: Buffer.from(dns), stderr: '✗ Остановка на шаге «7/7 Имена DuckDNS и HTTPS»: Bind for 0.0.0.0:443 failed' };
+      return { code: 0, stdout: Buffer.from(`▶ 7/7 Имена DuckDNS и HTTPS\n${dns}  ✓ Имена ведут сюда\n`), stderr: '' };
     }
     return { code: 0, stdout: Buffer.from(/git -C/.test(script) ? 'abc1234 последний коммит\n' : ''), stderr: '' };
   };
@@ -260,6 +267,7 @@ test('расписание: когда VPN-имя ещё на старом IP, �
   assert.deepEqual(w.log.removed, []);
   assert.equal(w.log.unfreezes.length, 0);
   assert.equal(w.handover.get('pending').server.ip, NEW_IP);
+  assert.equal(w.handover.get('pending').dnsState, 'accepted');
   await assert.rejects(w.createWorker().confirm({ ip: NEW_IP }), /не подтвердили нужный VPS/);
 });
 
@@ -438,6 +446,59 @@ test('переезд: старый доступен из РФ, но не зам�
   assert.ok(!w.log.root.some((c) => /--finish/.test(c.script)));
   assert.deepEqual(w.log.removed, ['7300001'], 'новый сервер удалён');
   assert.equal(w.log.unfreezes.length, 1, 'проверен возврат после возможной заморозки');
+});
+
+test('аварийный переезд: старый снимок, неизвестная дата и дата в будущем останавливают заказ', async () => {
+  for (const [name, backupAge] of [['old', 181 * 60000], ['unknown', null], ['future', -60000]]) {
+    const w = await world(`backup-age-${name}`, { fakeAge: true, backupAge });
+    await assert.rejects(w.migration.migrate({ automatic: true }), /восстановление с последнего бэкапа остановлено/);
+    assert.deepEqual(w.log.orders, []);
+    assert.deepEqual(w.log.freezes, []);
+  }
+});
+
+test('аварийный переезд: снимок может устареть во время подготовки VPS', async () => {
+  const w = await world('backup-age-during-order', { fakeAge: true, probe: 'down', freeze: 'none', backupAge: 179 * 60000 });
+  const order = w.cloud.order;
+  w.cloud.order = async (options) => {
+    await w.wait(2 * 60000);
+    return order(options);
+  };
+  await assert.rejects(w.migration.migrate({ automatic: true }), /восстановление с последнего бэкапа остановлено/);
+  assert.equal(w.log.orders.length, 1);
+  assert.ok(!w.log.root.some((c) => /--finish/.test(c.script)));
+});
+
+test('переезд: ручное подтверждение допускает старый снимок и сообщает его возраст', async () => {
+  const opts = { fakeAge: true, probe: 'down', freeze: 'none', backupAge: 4 * 3600000 };
+  const rejected = await world('backup-age-manual-without-confirmation', opts);
+  await assert.rejects(rejected.migration.migrate(), /--allow-stale-backup/);
+  assert.ok(!rejected.log.root.some((c) => /--finish/.test(c.script)));
+  const confirmed = await world('backup-age-manual-confirmed', opts);
+  assert.equal((await confirmed.migration.migrate({ allowStaleBackup: true })).awaitingConfirmation, true);
+  assert.ok(confirmed.log.notes.some((line) => /снимок от .*прошло 4 ч.*оператор подтвердил.*сверьте платежи/.test(line)));
+});
+
+test('аварийный переезд: ошибка финального архива не считается отсутствием связи со старым VPS', async () => {
+  const w = await world('broken-archive', { fakeAge: true, probe: 'down', freeze: 'broken-archive' });
+  await assert.rejects(w.migration.migrate({ automatic: true }), /итог заморозки неизвестен/);
+  assert.ok(!w.log.root.some((c) => /--finish/.test(c.script)));
+  assert.deepEqual(w.log.removed, []);
+  assert.equal(w.handover.get('pending').freezeState, 'requested');
+});
+
+test('переезд: SSH оборвался во время переключения, повтор и откат остановлены', async () => {
+  const w = await world('cutover-disconnect', {
+    fakeAge: true,
+    ssh: (script) => /--finish/.test(script)
+      ? { code: 255, stdout: Buffer.alloc(0), stderr: `Connection closed by ${NEW_IP} port 22` }
+      : undefined
+  });
+  await assert.rejects(w.migration.migrate(), /код 255/);
+  assert.equal(w.log.root.filter(({ script }) => /--finish/.test(script)).length, 1);
+  assert.deepEqual(w.log.unfreezes, []);
+  assert.deepEqual(w.log.removed, []);
+  assert.equal(w.handover.get('pending').dnsState, 'unknown');
 });
 
 test('переезд: сбой подготовки — старый не тронут, новый удалён', { skip: !HAS_TOOLS && 'нет age' }, async () => {

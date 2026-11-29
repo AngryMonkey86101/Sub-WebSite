@@ -292,7 +292,7 @@ test('автоматический переезд — без хостеров «
     const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u', ZOMRO_PASSWORD: 'p', AEZA_API_KEY: KEY, AEZA_PRODUCT: '41', ...env });
     const m = createMigration({
       config, keys: {}, state: createState(dataDir), clouds: { zomro: make('zomro'), aeza: make('aeza') }, orders: createOrders(dataDir),
-      backups: { latest: () => ({ file: join(dataDir, 'latest.age') }) }, monitor: { probeServer: async () => ({ ok: false, reason: 'заблокирован' }) },
+      backups: { latest: () => ({ file: join(dataDir, 'latest.age'), createdAt: Date.now() }) }, monitor: { probeServer: async () => ({ ok: false, reason: 'заблокирован' }) },
       notify: async () => {}, run: async () => ({ code: 1 }), lookup: async () => ({ address: '77.1.2.3' }), wait: async () => {}, tcp: async () => true, out: () => {}
     });
     return m.migrate(options);

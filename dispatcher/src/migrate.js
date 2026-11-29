@@ -1,13 +1,14 @@
-import { mkdirSync, readFileSync, writeFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { randomUUID } from 'node:crypto';
 import { tcpOpen } from './zomroTest.js';
 import { serverName } from './cloud.js';
 import { stopper, CancelledError } from './cancel.js';
 import { chooseTariff } from './tariffPick.js';
 import { rotationKey } from './plannedRotation.js';
-import { msk } from './schedule.js';
-import { createState } from './state.js';
+import { msk, span } from './schedule.js';
+import { createState, withStateLock } from './state.js';
 
 // Переезд на новый сервер (docs/PLAN.md, раздел 15, этапы 5–7). Один и тот же порядок и для
 // переезда по команде, и для плановой смены, и для аварии:
@@ -40,6 +41,8 @@ const PLANNED_DNS_RETRY_DELAYS = [5 * MIN, 15 * MIN, 30 * MIN];
 
 class MigrationError extends Error {}
 class OrderPreflightDnsError extends MigrationError {}
+const dnsNames = (output) => /^DNS_NAMES ([\w.-]+) ([\w.-]+)\r?$/m.exec(output);
+const dnsPhase = (output) => [...output.matchAll(/^DNS_PHASE (before-request|requested|accepted)\r?$/gm)].at(-1)?.[1];
 
 const NAMES = { zomro: 'Zomro', aeza: 'Aeza' };
 
@@ -48,31 +51,56 @@ function createMigration({ config, keys, state, plannedState, handover = createS
   const lockFile = join(config.dataDir, 'migration.lock');
   const knownRoot = join(dir, 'known_hosts_root');
   const started = now();
+  let lease = null;
   const elapsed = () => `${Math.max(1, Math.round((now() - started) / MIN))} мин`;
   const say = (line) => out(`[${new Date(now()).toISOString().slice(11, 16)} UTC] ${line}`);
 
   // --- одновременно — только один переезд ---
-  function lock() {
+  function lock({ newMigration = false } = {}) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      writeFileSync(lockFile, `${JSON.stringify({ pid: process.pid, at: now() })}\n`, { flag: 'wx', mode: 0o600 });
-      return;
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-    }
-    // замок старше 8 часов — переезд упал, не убрав его (контейнер перезапустился)
-    const age = now() - statSync(lockFile).mtimeMs;
-    if (age < 8 * HOUR) throw new MigrationError(`Переезд уже идёт (начат ${Math.round(age / MIN)} мин назад) — посмотрите migrate-status`);
-    writeFileSync(lockFile, `${JSON.stringify({ pid: process.pid, at: now() })}\n`, { mode: 0o600 });
+    withStateLock(config.dataDir, () => {
+      if (newMigration && handover.get('pending')) {
+        throw new MigrationError('предыдущий переезд ждёт подтверждения: migrate-status');
+      }
+      const candidate = { kind: 'migration', owner: randomUUID(), pid: process.pid, at: now() };
+      try {
+        writeFileSync(lockFile, `${JSON.stringify(candidate)}\n`, { flag: 'wx', mode: 0o600 });
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        const age = Math.max(0, now() - statSync(lockFile).mtimeMs);
+        throw new MigrationError(`Переезд уже идёт или занята выкладка (замок: ${Math.round(age / MIN)} мин) — посмотрите migrate-status`);
+      }
+      lease = candidate;
+    });
   }
-  const touch = () => writeFileSync(lockFile, `${JSON.stringify({ pid: process.pid, at: now() })}\n`, { mode: 0o600 });
-  const unlock = () => rmSync(lockFile, { force: true });
+
+  function ownsLock() {
+    if (!lease) return false;
+    try {
+      return JSON.parse(readFileSync(lockFile, 'utf8')).owner === lease.owner;
+    } catch (err) {
+      if (err.code === 'ENOENT') return false;
+      throw err;
+    }
+  }
+
+  const touch = () => withStateLock(config.dataDir, () => {
+    if (!ownsLock()) throw new MigrationError('замок этого переезда утрачен');
+    const tmp = `${lockFile}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify({ ...lease, at: now() })}\n`, { mode: 0o600 });
+    renameSync(tmp, lockFile);
+  });
+  const unlock = () => withStateLock(config.dataDir, () => {
+    if (ownsLock()) rmSync(lockFile);
+    lease = null;
+  });
 
   // ход переезда — для migrate-status и меню
   function phase(name, extra = {}) {
-    const current = state.get('migration') ?? {};
-    state.set('migration', { ...current, ...extra, phase: name, updatedAt: now() });
-    touch();
+    withStateLock(config.dataDir, () => {
+      touch();
+      state.update('migration', (current) => ({ ...current, ...extra, phase: name, updatedAt: now() }));
+    });
   }
 
   // --- новый сервер: root по паролю, заданному при заказе ---
@@ -93,6 +121,8 @@ function createMigration({ config, keys, state, plannedState, handover = createS
   // обновления). Команда при этом не выполнялась — повторить её можно, не боясь сделать дважды.
   const UNREACHABLE = /connect to host \S+ port \d+: (Connection refused|Connection timed out|No route to host|Network is unreachable)|kex_exchange_identification|ssh_exchange_identification|Connection (reset|closed) by \S+ port \d+|Connection timed out during banner exchange/i;
   const unreachable = (res) => res.code === 255 && UNREACHABLE.test(String(res.stderr ?? ''));
+  const beforeSshCommand = (res) => res.code === 255 && !res.timedOut && !res.stdout?.length &&
+    /^(?:ssh: connect to host \S+ port \d+: (?:Connection refused|Connection timed out|No route to host|Network is unreachable)|(?:kex_exchange_identification|ssh_exchange_identification): .+|Connection timed out during banner exchange)\r?$/im.test(String(res.stderr ?? ''));
   const why = (res) => String(res.stderr ?? '').trim().split('\n').filter(Boolean).at(-1) ?? `код ${res.code}`;
   const reconnectMs = (server) => config[server.provider]?.sshTimeout ?? 15 * MIN;
 
@@ -109,11 +139,12 @@ function createMigration({ config, keys, state, plannedState, handover = createS
 
   // rootSsh, но сервер, не принявший соединение, получает время до reconnectMs: ждём порт 22 и
   // повторяем. Сбой самой команды (код не 255 или обрыв посреди работы) не повторяется.
-  async function rootSshRetry(server, script, options) {
+  async function rootSshRetry(server, script, { onlyBeforeCommand = false, ...options } = {}) {
     const deadline = now() + reconnectMs(server);
+    const retryable = onlyBeforeCommand ? beforeSshCommand : unreachable;
     for (;;) {
       const res = await rootSsh(server, script, options);
-      if (!unreachable(res) || now() >= deadline) return res;
+      if (!retryable(res) || now() >= deadline) return res;
       say(`  SSH ${server.ip} не принял соединение (${why(res)}) — жду, пока сервер поднимется, и повторяю`);
       touch();
       await waitPort(server, deadline);
@@ -149,7 +180,13 @@ function createMigration({ config, keys, state, plannedState, handover = createS
       }
       const tail = lines.filter((l) => !/^ {4}/.test(l)).slice(-6).join('\n');
       const more = lines.some((l) => /^ {4}/.test(l)) ? `\nСостояние контейнеров и журналы — в ${file} на диспетчере` : '';
-      throw new MigrationError(`${what}: ${res.timedOut ? 'не уложилось во время' : `код ${res.code}`}${tail ? `\n${tail}` : ''}${more}`);
+      const err = new MigrationError(`${what}: ${res.timedOut ? 'не уложилось во время' : `код ${res.code}`}${tail ? `\n${tail}` : ''}${more}`);
+      const stdout = String(res.stdout ?? '');
+      err.exitCode = res.timedOut ? null : res.code;
+      err.commandNotStarted = beforeSshCommand(res);
+      err.dnsPhase = dnsPhase(stdout);
+      err.dnsNames = dnsNames(stdout);
+      throw err;
     }
     return res.stdout.toString();
   }
@@ -187,7 +224,9 @@ function createMigration({ config, keys, state, plannedState, handover = createS
     await upload(server, 'key', Buffer.from(sealed.key));
     const caddy = sealed.files['caddy.tar.gz.age'] ? `--caddy ${WORK}/caddy.tar.gz.age ` : '';
     beforeRun();
-    const output = await root(server, `NO_COLOR=1 bash /root/sub-website/server/scripts/restore.sh ${mode} --key-file ${WORK}/key ${caddy}${WORK}/backup.tar.gz.age; code=$?; rm -rf ${WORK}; exit $code`, `restore.sh ${mode}`, { timeoutMs: 45 * MIN });
+    const output = await root(server, `NO_COLOR=1 bash /root/sub-website/server/scripts/restore.sh ${mode} --key-file ${WORK}/key ${caddy}${WORK}/backup.tar.gz.age; code=$?; rm -rf ${WORK}; exit $code`, `restore.sh ${mode}`, {
+      timeoutMs: 45 * MIN, onlyBeforeCommand: mode === '--finish'
+    });
     for (const line of output.split('\n').filter((l) => /✓|⚠|✗|▶/.test(l)).slice(-12)) say(`  ${line.trim()}`);
     return output;
   }
@@ -219,6 +258,18 @@ function createMigration({ config, keys, state, plannedState, handover = createS
   }
 
   const identity = ({ id, name, ip, provider }) => ({ id, name, ip, provider });
+
+  function checkRecoveryBackup(backup, allowStaleBackup) {
+    const age = Number.isFinite(backup.createdAt) ? now() - backup.createdAt : -1;
+    const description = age >= 0 ? `снимок от ${msk(backup.createdAt)} (прошло ${span(age)})` : 'возраст снимка неизвестен';
+    if (age >= 0 && age <= config.migration.maxBackupAge) return description;
+
+    const limit = config.migration.maxBackupAge / MIN;
+    if (!allowStaleBackup) {
+      throw new MigrationError(`восстановление с последнего бэкапа остановлено: ${description}, допустимо ${limit} мин. После проверки снимка ручной запуск: migrate --yes --allow-stale-backup.`);
+    }
+    return `${description}, оператор подтвердил восстановление за пределами ${limit} мин`;
+  }
 
   async function checkNamesAndPortal(vpnHost, ip) {
     const seen = await monitor.probeServer(ip);
@@ -403,19 +454,22 @@ function createMigration({ config, keys, state, plannedState, handover = createS
   // --- переезд ---
   // providers — хостеры по порядку для этого переезда (по умолчанию — все из CLOUD_ORDER);
   // automatic — переезд без вашей команды (смена по расписанию, авария): только хостеры в режиме auto
-  async function migrate({ reason = 'по команде', providers = null, automatic = false, planned = null } = {}) {
+  async function migrate({ reason = 'по команде', providers = null, automatic = false, planned = null, allowStaleBackup = false } = {}) {
+    if (allowStaleBackup && (automatic || planned)) throw new MigrationError('старый бэкап можно подтвердить только в ручном переезде');
     only = providers ?? (automatic ? config.autoProviders : null);
     if (automatic && !providerList().length) throw new MigrationError(`Для автоматического переезда нет хостера в режиме auto (сейчас: ${config.providers.map((n) => `${NAMES[n]} — ${config.modes[n]}`).join(', ') || 'ни одного'})`);
     if (!providerList().length) throw new MigrationError('Хостер не настроен: впишите в .env ZOMRO_USER и ZOMRO_PASSWORD или AEZA_API_KEY');
-    lock();
-    if (handover.get('pending')) {
-      unlock();
-      throw new MigrationError('предыдущий переезд ждёт подтверждения: migrate-status');
-    }
+    lock({ newMigration: true });
     let server = null;
     let frozen = null;
     const freezeAttempts = [];
     let namesMoved = false;
+    let pending = null;
+    let restoreStarted = false;
+    const saveHandover = (extra) => {
+      pending = { ...pending, ...extra };
+      handover.set('pending', pending);
+    };
     let job = null;
     const finishPlanned = planned?.stage === 'finish';
     const savePlan = (extra) => {
@@ -436,6 +490,7 @@ function createMigration({ config, keys, state, plannedState, handover = createS
       state.set('migration', { phase: 'start', reason, startedAt: started, updatedAt: now(), error: null, ...(job?.server ? { server: job.server.name, provider: job.server.provider, ip: job.server.ip } : {}) });
       const latest = backups.latest();
       if (!latest && !finishPlanned) throw new MigrationError('На диспетчере нет ни одного бэкапа — переезжать не с чего');
+      if (automatic && !finishPlanned) checkRecoveryBackup(latest, false);
       const oldIp = await resolves();
       let oldServer = null;
       for (const name of providerList()) {
@@ -475,11 +530,18 @@ function createMigration({ config, keys, state, plannedState, handover = createS
 
       // 3. заморозка старого — напрямую, иначе через новый сервер
       if (finishPlanned && (await resolves()) !== oldIp) throw new MigrationError('адрес исходного портала изменился перед заморозкой');
-      let pending = { server: identity(server), previous: oldServer ? { ...identity(oldServer), ours: oldServer.ours } : { ip: oldIp }, slot: job?.at ?? null };
-      handover.set('pending', pending);
+      saveHandover({
+        operationId: lease.owner,
+        server: identity(server),
+        previous: oldServer ? { ...identity(oldServer), ours: oldServer.ours } : { ip: oldIp },
+        slot: job?.at ?? null,
+        freezeState: 'requested',
+        dnsState: 'before-request'
+      });
       phase('freeze');
       if (finishPlanned) savePlan({ freezeStarted: true });
       let final = null;
+      let unreachableFromBoth = true;
       for (const [how, options] of [['напрямую', {}], ['через новый сервер', { proxy: viaNew(server) }]]) {
         freezeAttempts.push(options);
         try {
@@ -488,32 +550,47 @@ function createMigration({ config, keys, state, plannedState, handover = createS
           say(`✓ Старый сервер заморожен (${how}): финальный бэкап и сертификаты получены`);
           break;
         } catch (err) {
+          unreachableFromBoth &&= err.beforeCommand === true;
           say(`  заморозить ${how} не вышло: ${err.message}`);
         }
       }
       let sealed;
       if (final) {
+        saveHandover({ freezeState: 'archive-ready' });
         sealed = await reseal({ 'backup.tar.gz.age': readFileSync(final.backup), 'caddy.tar.gz.age': readFileSync(final.caddy) });
       } else {
-        // старый сервер не отвечает ни из РФ, ни из-за рубежа — значит, он мёртв: с последнего бэкапа
         if (finishPlanned || probe.ok) throw new MigrationError('старый сервер доступен из РФ, но не замораживается — переезд остановлен, чтобы не было двух ботов. Обновите портал на старом сервере');
-        say(`⚠️ Старый сервер не отвечает — переезжаю с последнего бэкапа (${latest.file.split('/').at(-1)})`);
-        await notify(`⚠️ Старый сервер не отвечает ни из РФ, ни из-за рубежа — переезжаю с последнего бэкапа. Изменения после него (если были) потеряются.`);
-        sealed = await reseal({ 'backup.tar.gz.age': readFileSync(latest.file) });
+        if (!unreachableFromBoth) throw new MigrationError('итог заморозки неизвестен. Перед восстановлением проверьте старый портал');
+        saveHandover({ freezeState: 'unreachable' });
+        const recovery = backups.latest() ?? latest;
+        const snapshot = checkRecoveryBackup(recovery, allowStaleBackup);
+        say(`⚠️ Старый сервер не отвечает — переезжаю с последнего бэкапа: ${snapshot}`);
+        await notify(`⚠️ Старый сервер не отвечает ни из РФ, ни из-за рубежа — переезжаю с последнего бэкапа: ${snapshot}. После переноса сверьте платежи, участников и VPN-ключи за пропущенный период.`);
+        sealed = await reseal({ 'backup.tar.gz.age': readFileSync(recovery.file) });
       }
 
       // 4. портал, имена, Caddy — на новом
       phase('finish');
       say('Перенос портала и имён (restore.sh --finish)…');
       let restored;
-      let restoreStarted = false;
       try {
-        restored = await restore(server, '--finish', sealed, () => { restoreStarted = true; });
+        restored = await restore(server, '--finish', sealed, () => {
+          saveHandover({ dnsState: 'unknown' });
+          restoreStarted = true;
+        });
       } catch (err) {
-        // имена DuckDNS переносятся на шаге 7/7: упало там — они, может быть, уже на новом (DNS
-        // ещё может отдавать старый IP). Тогда не откатывать: старый портал проснулся бы вторым ботом
-        // При потере связи удалённая команда могла продолжиться.
-        namesMoved = restoreStarted && (!/код 1\b[\s\S]*Остановка на шаге «[1-6]\/7\b/.test(err.message) || !oldIp || (await resolves()) !== oldIp);
+        if (restoreStarted && err.commandNotStarted) {
+          restoreStarted = false;
+          saveHandover({ dnsState: 'before-request' });
+        }
+        if (restoreStarted) {
+          const stopped = Number.isInteger(err.exitCode) && err.exitCode !== 255;
+          const legacyBeforeRequest = !err.dnsPhase && err.exitCode === 1 && /Остановка на шаге «[1-6]\/7\b/.test(err.message);
+          const beforeRequest = stopped && (err.dnsPhase === 'before-request' || legacyBeforeRequest);
+          const vpnHost = err.dnsNames?.[1] === config.portalHost ? err.dnsNames[2] : null;
+          namesMoved = !beforeRequest || !oldIp || (await resolves()) !== oldIp || (vpnHost !== null && (await resolves(vpnHost)) !== oldIp);
+          saveHandover({ dnsState: stopped ? err.dnsPhase ?? (legacyBeforeRequest ? 'before-request' : 'unknown') : 'unknown', ...(vpnHost ? { vpnHost } : {}) });
+        }
         throw err;
       }
       namesMoved = true;
@@ -522,11 +599,10 @@ function createMigration({ config, keys, state, plannedState, handover = createS
 
       // 5. проверка из РФ
       phase('verify');
-      const names = /^DNS_NAMES ([\w.-]+) ([\w.-]+)\r?$/m.exec(restored);
+      const names = dnsNames(restored);
       if (names?.[1] !== config.portalHost) throw new MigrationError('не удалось подтвердить имена портала и VPN после восстановления');
       const vpnHost = names[2];
-      pending = { ...pending, vpnHost, cutoverAt: now() };
-      handover.set('pending', pending);
+      saveHandover({ vpnHost, dnsState: 'accepted', cutoverAt: now() });
       // Ключ диспетчера у root больше не нужен после завершения восстановления.
       await rootSshRetry(server, `sed -i '/${MARK}/d' /root/.ssh/authorized_keys`, { timeoutMs: MIN });
       const verifyDeadline = now() + 15 * MIN;
@@ -535,7 +611,7 @@ function createMigration({ config, keys, state, plannedState, handover = createS
         await wait(30000);
       }
       await backups.trustHost();
-      handover.set('pending', { ...pending, backupIp: server.ip });
+      saveHandover({ dnsState: 'verified', backupIp: server.ip });
       await verifyBackup(vpnHost, server.ip);
       phase('awaiting-vpn');
       if (finishPlanned) savePlan({ phase: 'awaiting-vpn' });
@@ -544,6 +620,7 @@ function createMigration({ config, keys, state, plannedState, handover = createS
       await notify(confirmation);
       return { ok: true, server, reachable: true, awaitingConfirmation: true };
     } catch (err) {
+      if (!withStateLock(config.dataDir, ownsLock)) throw err;
       if (planned && !job) throw err;
       const message = err.message;
       say(`✗ ${message}`);
@@ -564,14 +641,27 @@ function createMigration({ config, keys, state, plannedState, handover = createS
         await notify(`⚠️ Переезд требует проверки DNS и работы портала: ${message}. Оба VPS сохранены.`);
         throw err;
       }
+      if (restoreStarted) {
+        try {
+          await root(server, 'if [ -f /home/deploy/family-vpn/docker-compose.yml ]; then cd /home/deploy/family-vpn && docker compose --ansi never stop portal caddy; fi', 'остановка нового портала перед откатом', { timeoutMs: MIN });
+        } catch (stopError) {
+          if (finishPlanned) savePlan({ phase: 'needs-check', error: stopError.message });
+          await notify(`⚠️ Перед откатом не удалось остановить новый портал: ${stopError.message}. Оба VPS сохранены.`);
+          throw err;
+        }
+      }
       // откат: старый — разморозить, новый — удалить
       let restoredOld = false;
       let unfreezeError = null;
       for (const route of frozen ? [frozen] : freezeAttempts) {
         try {
           await backups.unfreeze(route);
+          const oldIp = pending?.previous?.ip;
+          const resumed = oldIp ? await monitor.probeServer(oldIp) : null;
+          if (!resumed?.ok || resumed.ip !== oldIp) throw new Error('прежний портал не прошёл проверку HTTPS после разморозки');
           say('↩ Старый сервер разморожен');
           restoredOld = true;
+          state.update('migration', (current) => ({ ...current, rollbackConfirmedAt: now() }));
           break;
         } catch (e) {
           unfreezeError = e;

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { createState } from '../src/state.js';
-import { createHangWatch } from '../src/hang.js';
+import { abandonMigration, createHangWatch } from '../src/hang.js';
 
 // Зависания: цикл службы, переезд без движения, health.js для Docker.
 
@@ -117,6 +117,21 @@ test('выкладка: замок блокирует переезд, переж
   assert.equal(existsSync(w.lockFile), false);
   assert.deepEqual(w.state.get('migration'), { phase: 'done' });
   assert.deepEqual(w.notes, []);
+});
+
+test('живой владелец переезда сохраняет замок при перезапуске службы и ручном abandon', async () => {
+  const w = world('live-lease');
+  const owner = 'cb17fa7f-c947-41a2-83c9-ce1fdcc408b9';
+  const data = { kind: 'migration', owner, pid: 4242, at: w.now() - 5 * MIN };
+  writeFileSync(w.lockFile, JSON.stringify(data));
+  utimesSync(w.lockFile, data.at / 1000, data.at / 1000);
+  w.state.set('migration', { phase: 'freeze' });
+  assert.equal((await w.make(w.now()).migration()).action, 'none');
+  assert.equal(JSON.parse(readFileSync(w.lockFile, 'utf8')).owner, owner);
+  writeFileSync(w.lockFile, JSON.stringify({ ...data, pid: process.pid }));
+  assert.equal(abandonMigration({ config: w.config, state: w.state }, 'ручное снятие'), null);
+  assert.equal(w.state.get('migration').phase, 'freeze');
+  assert.ok(existsSync(w.lockFile));
 });
 
 test('переезд: сервер собирается, замок не обновлялся HANG_MIGRATION_MIN — процесс остановлен', async () => {

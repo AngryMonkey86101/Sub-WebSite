@@ -15,11 +15,20 @@ const MAGIC = 'age-encryption.org/v1\n';
 const NEEDED = ['env', 'amnezia.json', 'portal.sqlite'];
 // после неудачи следующая попытка — не раньше чем через 10 минут
 const RETRY = 10 * 60 * 1000;
+const NO_CONNECTION = /^ssh: connect to host \S+ port \d+: (Connection refused|Connection timed out|No route to host|Network is unreachable)\r?$/m;
+const NO_TUNNEL = /^channel \d+: open failed: connect failed: (Connection refused|Connection timed out|No route to host|Network is unreachable)\r?$/m;
 
 const pad = (n) => String(n).padStart(2, '0');
 function stamp(ms) {
   const d = new Date(ms);
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}`;
+}
+
+function backupCreatedAt(file) {
+  const match = /^family-vpn-(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})\.tar\.gz\.age$/.exec(file);
+  if (!match) return null;
+  const time = Date.parse(`${match[1]}T${match[2]}:${match[3]}:00Z`);
+  return Number.isFinite(time) && stamp(time) === `${match[1]}-${match[2]}${match[3]}` ? time : null;
 }
 
 // Файлы архива tar (ustar): заголовки по 512 байт, имя — 0..100, размер (восьмеричный) — 124..136,
@@ -118,7 +127,7 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
   function latest() {
     const files = readdirSync(dir).filter((f) => /^family-vpn-.*\.tar\.gz\.age$/.test(f)).sort();
     const file = files.at(-1);
-    return file ? { file: join(dir, file), size: statSync(join(dir, file)).size } : null;
+    return file ? { file: join(dir, file), size: statSync(join(dir, file)).size, createdAt: backupCreatedAt(file) } : null;
   }
 
   async function pull({ targetIp = null } = {}) {
@@ -149,7 +158,7 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
         const since = previous.lastAt ?? state.get('startedAt') ?? time;
         if (!previous.alerted && time - since >= config.backupAlertAfter && isServerUp()) {
           next.alerted = true;
-          await notify(`⚠️ Свежего бэкапа нет ${Math.round((time - since) / 3600000)} ч: ${err.message}. Без него автоматический переезд возьмёт старый.`);
+          await notify(`⚠️ Свежего бэкапа нет ${Math.round((time - since) / 3600000)} ч: ${err.message}. Автоматическое восстановление ограничено возрастом последнего снимка.`);
         }
         state.set('backup', next);
         log.error('Бэкап не получен:', err.message);
@@ -173,7 +182,14 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
   // Команда на сервере: backup, freeze, unfreeze, status (server/scripts/dispatcher-command.sh)
   async function remote(command, timeoutMs = 60000, options = {}) {
     const res = await run('ssh', sshArgs(command, options), { timeoutMs });
-    if (res.code !== 0) throw new Error(sshReason(res, config.portalHost));
+    if (res.code !== 0) {
+      const err = new Error(sshReason(res, config.portalHost));
+      // Разрыв уже открытого SSH-сеанса и ошибка удалённой команды оставляют итог заморозки неизвестным.
+      if (command === 'freeze' && res.code === 255 && !res.timedOut && !res.stdout?.length) {
+        err.beforeCommand = NO_CONNECTION.test(res.stderr) || Boolean(options.proxy && NO_TUNNEL.test(res.stderr));
+      }
+      throw err;
+    }
     return res.stdout;
   }
 

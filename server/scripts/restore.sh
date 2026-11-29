@@ -51,6 +51,7 @@ fi
 STEP="подготовка"
 FAILED=""
 DIED=0
+DNS_PHASE=before-request
 step() { STEP=$*; printf '\n%s\n' "${BOLD}${CYAN}▶ $*${R}"; }
 ok()   { printf '  %s\n' "${GREEN}✓${R} $*"; }
 warn() { printf '  %s\n' "${YELLOW}⚠${R} $*"; }
@@ -62,6 +63,7 @@ on_exit() {
   local code=$?
   # расшифрованный бэкап и ключ не остаются на диске ни при успехе, ни при ошибке
   rm -rf "$WORK"
+  if [ "$code" -ne 0 ]; then printf 'DNS_PHASE %s\n' "$DNS_PHASE"; fi
   if [ "$code" -ne 0 ] && [ "$DIED" -eq 0 ]; then
     printf '%s\n' "${RED}✗ Остановка на шаге «$STEP»: не выполнилась команда «${FAILED:-?}» (код $code).${R}" >&2
     printf '%s\n' "  Причина — в сообщениях выше. Скрипт можно запустить снова с тем же файлом бэкапа." >&2
@@ -341,8 +343,11 @@ else
   read -r ANSWER || ANSWER=""
 fi
 if [[ "$ANSWER" =~ ^[yYдД] ]]; then
-  cli duckdns --takeover
   printf 'DNS_NAMES %s %s\n' "$PORTAL_HOST" "$VPN_HOST"
+  DNS_PHASE=requested
+  cli duckdns --takeover
+  DNS_PHASE=accepted
+  printf 'DNS_PHASE %s\n' "$DNS_PHASE"
   if [ -f "$WORK/caddy.tar.gz" ]; then
     # прежние сертификаты: Let's Encrypt выпускает не больше 5 одинаковых в неделю
     compose run --rm --no-deps -T -u root --entrypoint sh -v "$WORK:/restore:ro" caddy -c 'tar -xzf /restore/caddy.tar.gz -C /data'

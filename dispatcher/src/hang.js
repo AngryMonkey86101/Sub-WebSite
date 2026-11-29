@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync, statSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { withStateLock } from './state.js';
 
 // Зависания диспетчера (просьба 25.11.2026: аварийный переезд после отказа Zomro так и не
 // записал итог и держал замок — новый переезд не начинался 8 часов).
@@ -28,11 +29,28 @@ const PHASES = { start: 'начало', building: 'сборка сервера',
 const lockPath = (config) => join(config.dataDir, 'migration.lock');
 
 // Снять замок прерванного переезда и записать итог. was — фаза, на которой он прервался
-function abandonMigration({ config, state, now = () => Date.now() }, reason) {
-  const m = state.get('migration') ?? {};
-  rmSync(lockPath(config), { force: true });
-  state.set('migration', { ...m, phase: 'failed', error: reason, updatedAt: now() });
-  return { was: m.phase ?? null, server: m.server ?? null, frozenRisk: ['freeze', 'finish', 'verify'].includes(m.phase) };
+function abandonMigration({ config, state, now = () => Date.now(), protectActive = true }, reason) {
+  return withStateLock(config.dataDir, () => {
+    const file = lockPath(config);
+    let text;
+    try {
+      text = readFileSync(file, 'utf8');
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    }
+    let info;
+    try {
+      info = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (info?.kind === 'deploy' || (protectActive && Number.isInteger(info?.pid) && info.pid > 0 && alive(info.pid))) return null;
+    const m = state.get('migration') ?? {};
+    state.set('migration', { ...m, phase: 'failed', error: reason, updatedAt: now() });
+    rmSync(file);
+    return { was: m.phase ?? null, server: m.server ?? null, frozenRisk: ['freeze', 'finish', 'verify'].includes(m.phase) };
+  });
 }
 
 function alive(pid) {
@@ -47,7 +65,7 @@ function alive(pid) {
 // это действительно процесс переезда (pid мог достаться другому процессу)
 function isMigration(pid) {
   try {
-    return /cli\.js\0migrate\0/.test(readFileSync(`/proc/${pid}/cmdline`, 'utf8'));
+    return /cli\.js\0migrate(?:-confirm)?\0/.test(readFileSync(`/proc/${pid}/cmdline`, 'utf8'));
   } catch {
     return false;
   }
@@ -96,18 +114,18 @@ function createHangWatch({ config, state, notify, now = () => Date.now(), bootAt
   }
 
   // --- 2. переезд ---
-  async function migration() {
+  function inspectMigration(report) {
     let st;
     try {
       st = statSync(lock);
     } catch {
       return { action: 'none' };
     }
-    let info = {};
+    let info;
     try {
       info = JSON.parse(readFileSync(lock, 'utf8'));
     } catch {
-      info = {};
+      return { action: 'none' };
     }
     if (info?.kind === 'deploy') {
       // Выкладка переживает пересоздание контейнера. Старый замок после
@@ -128,9 +146,11 @@ function createHangWatch({ config, state, notify, now = () => Date.now(), bootAt
     const pid = Number(info.pid);
     const pidOk = Number.isInteger(pid) && pid > 0;
     // замок старше запуска службы — процесс переезда погиб вместе с контейнером; или процесса нет
-    if (st.mtimeMs < bootAt || (pidOk && !isAlive(pid))) {
-      const r = abandonMigration({ config, state, now }, `прерван: процесс переезда остановился на шаге «${where}» без итога`);
-      await notify(`♻️ Переезд прервался на шаге «${where}» и не записал итог — замок снят.${r.server ? ` Заказанный сервер ${r.server} — в учёте.` : ''}${r.frozenRisk ? ' ⚠️ Старый сервер мог остаться замороженным. Проверьте оба VPS и DNS перед разморозкой (unfreeze) или повторным переездом.' : ' Можно переезжать снова.'}`);
+    const liveOwner = info.owner && pidOk && isAlive(pid) && isMigrationProcess(pid);
+    if (!liveOwner && (st.mtimeMs < bootAt || (pidOk && !isAlive(pid)))) {
+      const r = abandonMigration({ config, state, now, protectActive: false }, `прерван: процесс переезда остановился на шаге «${where}» без итога`);
+      if (!r) return { action: 'none' };
+      report(`♻️ Переезд прервался на шаге «${where}» и не записал итог — замок снят.${r.server ? ` Заказанный сервер ${r.server} — в учёте.` : ''}${r.frozenRisk ? ' ⚠️ Старый сервер мог остаться замороженным. Проверьте оба VPS и DNS перед разморозкой (unfreeze) или повторным переездом.' : ' Можно переезжать снова.'}`);
       return { action: 'abandoned', phase };
     }
     if (!pidOk) return { action: 'none' };
@@ -140,18 +160,28 @@ function createHangWatch({ config, state, notify, now = () => Date.now(), bootAt
         kill(pid);
       } catch (err) {
         log.error?.(`переезд ${pid}: ${err.message}`);
+        return { action: 'none' };
       }
+      if (isAlive(pid)) return { action: 'stopping', phase };
       const minutes = Math.round(idle / MIN);
-      const r = abandonMigration({ config, state, now }, `завис на шаге «${where}»: ${minutes} мин без движения — остановлен`);
-      await notify(`♻️ Переезд завис на шаге «${where}» (${minutes} мин без движения) — остановил его. Старый сервер не трогали.${r.server ? ` Заказанный сервер ${r.server} — в учёте, удалится сам.` : ''} Можно переезжать снова: меню → «Переезд сейчас»${config.emergency.enabled ? '; аварийный переезд попробует снова сам' : ''}.`);
+      const r = abandonMigration({ config, state, now, protectActive: false }, `завис на шаге «${where}»: ${minutes} мин без движения — остановлен`);
+      if (!r) return { action: 'none' };
+      report(`♻️ Переезд завис на шаге «${where}» (${minutes} мин без движения) — остановил его. Старый сервер не трогали.${r.server ? ` Заказанный сервер ${r.server} — в учёте, удалится сам.` : ''} Можно переезжать снова: меню → «Переезд сейчас»${config.emergency.enabled ? '; аварийный переезд попробует снова сам' : ''}.`);
       return { action: 'killed', phase, minutes };
     }
     if (!SAFE.includes(phase) && idle >= config.hang.notifyMin * MIN && state.get('hangNotified') !== info.at) {
       state.set('hangNotified', info.at ?? null);
-      await notify(`⚠️ Переезд, похоже, завис на шаге «${where}»: ${Math.round(idle / MIN)} мин без движения. Сам не прерываю — старый сервер может быть заморожен. Проверьте: меню → «Переезд сейчас» (ход), node src/cli.js server; прервать — меню → «Перезапустить диспетчер».`);
+      report(`⚠️ Переезд, похоже, завис на шаге «${where}»: ${Math.round(idle / MIN)} мин без движения. Сам не прерываю — старый сервер может быть заморожен. Проверьте: меню → «Переезд сейчас» (ход), node src/cli.js server; прервать — меню → «Перезапустить диспетчер».`);
       return { action: 'notified', phase };
     }
     return { action: 'none' };
+  }
+
+  async function migration() {
+    let message;
+    const result = withStateLock(config.dataDir, () => inspectMigration((text) => { message = text; }));
+    if (message) await notify(message);
+    return result;
   }
 
   // Идёт переезд на шагах со старым сервером: перезапуск контейнера оборвал бы его посередине
