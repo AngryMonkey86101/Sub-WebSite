@@ -37,7 +37,7 @@ setting() { sed -n "s/^$1=//p" "$APP/.env" | tail -n 1 | tr -d '\r"'; }
 # Бэкап портала: из работающего портала — exec, из остановленного — разовым контейнером
 backup() {
   if [ -f "$MARK" ]; then
-    compose run --rm --no-deps -T portal "${CLI[@]}" backup --stdout
+    compose run --rm --no-deps -T portal "${CLI[@]}" backup --stdout "$@"
   else
     compose exec -T portal "${CLI[@]}" backup --stdout
   fi
@@ -45,13 +45,8 @@ backup() {
 
 # Сертификаты Caddy (том caddy_data) — tar.gz, зашифрованный теми же ключами, что и бэкап
 caddy_data() {
-  local args=() r
-  for r in "$(setting BACKUP_AGE_RECIPIENT)" "$(setting DISPATCHER_AGE_RECIPIENT)"; do
-    [ -z "$r" ] || args+=(-r "$r")
-  done
-  [ "${#args[@]}" -gt 0 ] || die "В .env нет ключей age (BACKUP_AGE_RECIPIENT)"
   compose run --rm --no-deps -T --entrypoint tar caddy czf - -C /data . \
-    | compose run --rm --no-deps -T --entrypoint age portal "${args[@]}"
+    | compose run --rm --no-deps -T portal "${CLI[@]}" backup-caddy --stdout "$@"
 }
 
 VERSION_FILE="$APP/.version"
@@ -126,8 +121,9 @@ case "$COMMAND" in
     compose stop portal caddy >/dev/null 2>&1
     TMP=$(mktemp -d)
     trap 'rm -rf "$TMP"' EXIT
-    backup > "$TMP/backup.tar.gz.age"
-    caddy_data > "$TMP/caddy.tar.gz.age"
+    BUNDLE=$(tr -d '-' < /proc/sys/kernel/random/uuid | tr -d '\n')
+    backup --bundle "$BUNDLE" > "$TMP/backup.tar.gz.age"
+    caddy_data --bundle "$BUNDLE" > "$TMP/caddy.tar.gz.age"
     [ -s "$TMP/backup.tar.gz.age" ] && [ -s "$TMP/caddy.tar.gz.age" ] || die "Финальный бэкап пустой"
     tar -cf - -C "$TMP" backup.tar.gz.age caddy.tar.gz.age
     ;;

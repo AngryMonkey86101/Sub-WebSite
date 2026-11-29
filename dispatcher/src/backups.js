@@ -1,8 +1,8 @@
 import { mkdirSync, readdirSync, rmSync, writeFileSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { gunzipSync } from 'node:zlib';
 import { run as defaultRun } from './run.js';
 import { parseHostKey, sshHostOptions } from './hostTrust.js';
+import { verifyBackupPayload } from './backupTrust.js';
 
 // Свежий бэкап с сервера VPN раз в час (docs/PLAN.md, раздел 15, этап 2). Нужен для переезда:
 // с заблокированного сервера из РФ бэкап уже не забрать, поэтому он должен лежать здесь заранее.
@@ -13,7 +13,6 @@ import { parseHostKey, sshHostOptions } from './hostTrust.js';
 // ключом, внутри должны быть env, amnezia.json и portal.sqlite. Расшифрованное на диск не пишется.
 
 const MAGIC = 'age-encryption.org/v1\n';
-const NEEDED = ['env', 'amnezia.json', 'portal.sqlite'];
 // после неудачи следующая попытка — не раньше чем через 10 минут
 const RETRY = 10 * 60 * 1000;
 const NO_CONNECTION = /^ssh: connect to host \S+ port \d+: (Connection refused|Connection timed out|No route to host|Network is unreachable)\r?$/m;
@@ -92,7 +91,7 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
     ...(command ? [command] : [])
   ];
 
-  async function verify(data) {
+  async function verify(data, { kind = 'portal', requireSigned = Boolean(config.backupTrust?.publicKey) } = {}) {
     if (data.length < MAGIC.length || data.subarray(0, MAGIC.length).toString('latin1') !== MAGIC) {
       throw new Error('сервер прислал не бэкап age — на сервере не та команда в authorized_keys или портал не настроен (BACKUP_AGE_RECIPIENT)');
     }
@@ -101,15 +100,9 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
       if (res.missing) throw new Error('в образе диспетчера нет age — пересоберите: docker compose up -d --build');
       throw new Error('бэкап не расшифровывается ключом диспетчера — впишите на сервере DISPATCHER_AGE_RECIPIENT (команда keys) и пересоберите портал');
     }
-    let names;
-    try {
-      names = tarNames(gunzipSync(res.stdout));
-    } catch {
-      throw new Error('бэкап расшифрован, но архив повреждён');
-    }
-    const missing = NEEDED.filter((name) => !names.includes(name));
-    if (missing.length) throw new Error(`в бэкапе нет ${missing.join(', ')}`);
-    return names;
+    return verifyBackupPayload(res.stdout, {
+      kind, requireSigned, publicKey: config.backupTrust?.publicKey, portalHost: config.portalHost, at: now()
+    });
   }
 
   function prune() {
@@ -140,8 +133,8 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
       try {
         const res = await run('ssh', sshArgs(null, { targetIp, knownHostFile }), { timeoutMs: 5 * 60000 });
         if (res.code !== 0) throw new Error(sshReason(res, config.portalHost));
-        await verify(res.stdout);
-        const name = `family-vpn-${stamp(time)}.tar.gz.age`;
+        const verified = await verify(res.stdout);
+        const name = `family-vpn-${stamp(verified.createdAt ?? time)}.tar.gz.age`;
         const file = join(dir, name);
         const temporary = `${file}.${process.pid}.tmp`;
         writeFileSync(temporary, res.stdout, { mode: 0o600 });
@@ -203,15 +196,20 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
     const backup = files['backup.tar.gz.age'];
     const caddy = files['caddy.tar.gz.age'];
     if (!backup || !caddy) throw new Error('сервер не отдал финальный бэкап и сертификаты — старый портал на сервере? обновите его');
-    await verify(backup);
+    const verified = await verify(backup);
     if (caddy.subarray(0, MAGIC.length).toString('latin1') !== MAGIC) throw new Error('сертификаты Caddy пришли незашифрованными или повреждёнными');
     const time = now();
+    if (verified.createdAt !== null) {
+      const checkedCaddy = await verify(caddy, { kind: 'caddy' });
+      if (!verified.bundle || checkedCaddy.bundle !== verified.bundle) throw new Error('сертификаты Caddy от другого комплекта бэкапа');
+      if (time - Math.min(verified.createdAt, checkedCaddy.createdAt) > 15 * 60000) throw new Error('финальный комплект бэкапа старше 15 минут');
+    }
     const rotation = join(config.dataDir, 'rotation', stamp(time));
     mkdirSync(rotation, { recursive: true, mode: 0o700 });
     for (const [name, data] of [['backup.tar.gz.age', backup], ['caddy.tar.gz.age', caddy]]) writeFileSync(join(rotation, name), data, { mode: 0o600 });
     pruneRotations();
     // финальный бэкап — и самый свежий обычный
-    const name = `family-vpn-${stamp(time)}.tar.gz.age`;
+    const name = `family-vpn-${stamp(verified.createdAt ?? time)}.tar.gz.age`;
     writeFileSync(join(dir, name), backup, { mode: 0o600 });
     prune();
     state.set('backup', { ...(state.get('backup') ?? {}), lastAt: time, size: backup.length, file: name, failedAt: null, error: null, alerted: false });

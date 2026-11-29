@@ -124,6 +124,10 @@ const SCHEMA = `
     UNIQUE (slot_id, order_id)
   );
   CREATE INDEX IF NOT EXISTS slot_terms_order ON slot_terms(order_id) WHERE order_id IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS vpn_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at INTEGER NOT NULL
+  );
 `;
 
 // Места покупателя (slots): у каждого оплаченного устройства свой срок. Ключ занимает место;

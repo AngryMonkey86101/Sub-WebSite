@@ -358,27 +358,30 @@ bash /home/deploy/family-vpn/scripts/install-reboot.sh
 
 ## Восстановление из бэкапа
 
-Расшифровать бэкап и посмотреть, что внутри, можно на любом Linux, в том числе на новом VPS:
+### Ключ подписи
+
+Один раз создайте пару Ed25519 в доверенном окружении. Файлы ключей храните отдельно от архива.
 
 ```bash
-sudo apt install -y age
+umask 077
+openssl genpkey -algorithm ED25519 -out backup-signing.pem
+openssl pkey -in backup-signing.pem -outform DER | openssl base64 -A > backup-signing.key
+openssl pkey -in backup-signing.pem -pubout -outform DER | openssl base64 -A > backup-signing.pub
 ```
 
-Создайте файл с закрытым ключом: выполните команду, вставьте три строки из менеджера паролей и нажмите Ctrl+D:
+Значение из `backup-signing.key` впишите в `BACKUP_SIGNING_KEY` в защищённом `.env` портала. Открытый ключ `backup-signing.pub` привяжите к этому порталу отдельно от резервных копий. Для переезда диспетчером настройте оба ключа в его `.env`. Он проверяет архив открытым ключом и передаёт закрытый ключ для подписи будущих копий по проверенному SSH новому VPS.
+
+### Ручное восстановление
+
+Передайте скрипту заранее сохранённый файл открытого ключа:
 
 ```bash
-cat > ~/backup-key.txt && chmod 600 ~/backup-key.txt
+bash server/scripts/restore.sh --backup-public-key-file ~/backup-signing.pub ~/family-vpn-2026-11-01.tar.gz.age
 ```
 
-Расшифруйте и распакуйте — вместо `family-vpn-2026-11-01.tar.gz.age` подставьте имя своего файла:
+В Windows передайте `-BackupPublicKeyFile` скрипту `migrate.ps1`. Чтобы на восстановленном VPS продолжилась подпись, передайте закрытый ключ отдельным файлом через `--backup-signing-key-file` или `-BackupSigningKeyFile`. Для старых архивов без подписи предусмотрен ручной режим `--allow-unsigned-backup` или `-AllowUnsignedBackup`.
 
-```bash
-mkdir -p ~/restore && age -d -i ~/backup-key.txt family-vpn-2026-11-01.tar.gz.age | tar xz -C ~/restore && ls ~/restore
-```
-
-В Windows понадобится `age.exe` со страницы [релизов age](https://github.com/FiloSottile/age/releases). Затем выполните `age -d -i backup-key.txt family-vpn-….tar.gz.age > backup.tar.gz` и `tar xzf backup.tar.gz`: `tar` встроен в Windows 10 и новее.
-
-Внутри четыре файла:
+Внутри архива:
 
 | Файл | Что это |
 |---|---|
@@ -386,6 +389,7 @@ mkdir -p ~/restore && age -d -i ~/backup-key.txt family-vpn-2026-11-01.tar.gz.ag
 | `amnezia.json` | Ключи и клиенты сервера AmneziaWG; на новом сервере загружаются через amnezia-api `POST /server/backup` |
 | `portal.sqlite` | База портала: участники, выданные ключи, настройки бота и сторожа |
 | `README.txt` | Описание этих файлов |
+| `manifest.json`, `manifest.sig` | Имя портала, время создания, хеши файлов и подпись Ed25519 |
 
 Переезд на новый VPS из такого бэкапа делает скрипт — следующий раздел. После ручной расшифровки удалите `~/backup-key.txt` и `~/restore`: там закрытые ключи.
 
@@ -409,7 +413,7 @@ mkdir -p ~/restore && age -d -i ~/backup-key.txt family-vpn-2026-11-01.tar.gz.ag
    ```
 4. Запустите переезд:
    ```bash
-   bash ~/sub-website/server/scripts/restore.sh ~/family-vpn-2026-11-01.tar.gz.age
+   bash ~/sub-website/server/scripts/restore.sh --backup-public-key-file ~/backup-signing.pub ~/family-vpn-2026-11-01.tar.gz.age
    ```
    Скрипт попросит закрытый ключ age: вставьте строку `AGE-SECRET-KEY-1…`, на экране она не появится. В конце он покажет, куда сейчас ведут имена DuckDNS, и спросит, направить ли их на новый сервер.
 5. Если старый сервер ещё работает, выключите его. На нём под `deploy` выполните `cd ~/family-vpn && docker compose down && docker stop amnezia-awg2`. Иначе бот будет работать на двух серверах сразу. Сам VPS удалите через пару дней, когда убедитесь, что всё работает.
@@ -461,9 +465,9 @@ mkdir -p ~/restore && age -d -i ~/backup-key.txt family-vpn-2026-11-01.tar.gz.ag
    ```
 3. Запустите его:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File $HOME\migrate.ps1
+   powershell -ExecutionPolicy Bypass -File $HOME\migrate.ps1 -BackupPublicKeyFile $HOME\backup-signing.pub
    ```
-   Можно и двойным щелчком по `server/scripts/windows/migrate.cmd`, если файлы репозитория есть на компьютере.
+   При запуске двойным щелчком по `server/scripts/windows/migrate.cmd` укажите путь к доверенному открытому ключу в ответ на запрос.
 
 Скрипт:
 - **находит бэкап** — самый свежий `family-vpn-*.tar.gz.age` в «Загрузках» или на рабочем столе. Если не найдёт, предложит перетащить файл в окно;
@@ -477,7 +481,7 @@ mkdir -p ~/restore && age -d -i ~/backup-key.txt family-vpn-2026-11-01.tar.gz.ag
 **Учения раз в квартал.** Возьмите временный дешёвый VPS и запустите скрипт с `--drill`:
 
 ```bash
-bash ~/sub-website/server/scripts/restore.sh --drill ~/family-vpn-2026-11-01.tar.gz.age
+bash ~/sub-website/server/scripts/restore.sh --drill --backup-public-key-file ~/backup-signing.pub ~/family-vpn-2026-11-01.tar.gz.age
 ```
 
 В этом режиме бот и сторож DuckDNS на временном сервере выключены, а имена не трогаются, поэтому рабочий сервер не задет. Скрипт дойдёт до «Учения пройдены», если бэкап расшифровался, AmneziaWG поднялся с прежним ключом сервера, а портал — с прежней базой. После этого удалите VPS.

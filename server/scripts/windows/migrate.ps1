@@ -15,6 +15,9 @@
 param(
   [string]$Backup = '',
   [string]$SshHostPublicKey = '',
+  [string]$BackupPublicKeyFile = '',
+  [string]$BackupSigningKeyFile = '',
+  [switch]$AllowUnsignedBackup,
   [switch]$Drill
 )
 
@@ -23,6 +26,8 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
 $Repo = 'https://github.com/AngryMonkey86101/Sub-WebSite.git'
 $RemoteBackup = '/root/family-vpn-backup.tar.gz.age'
+$RemoteBackupPub = '/root/family-vpn-backup.pub'
+$RemoteBackupSigner = '/root/family-vpn-backup.signer'
 
 function Step([string]$Text) { Write-Host ''; Write-Host "▶ $Text" -ForegroundColor Cyan }
 function Ok([string]$Text) { Write-Host "  ✓ $Text" -ForegroundColor Green }
@@ -37,6 +42,14 @@ foreach ($tool in @('ssh', 'scp', 'ssh-keygen')) {
   if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
     Fail "Нет программы $tool. Включите «Клиент OpenSSH»: Параметры → Система → Дополнительные компоненты."
   }
+}
+
+if (!$BackupPublicKeyFile -and !$AllowUnsignedBackup) {
+  $BackupPublicKeyFile = (Read-Host 'Путь к заранее сохранённому открытому ключу подписи backup-signing.pub').Trim().Trim('"')
+  if (!$BackupPublicKeyFile) { Fail 'Для старого архива без подписи запустите скрипт с -AllowUnsignedBackup.' }
+}
+foreach ($path in @($BackupPublicKeyFile, $BackupSigningKeyFile)) {
+  if ($path -and !(Test-Path -LiteralPath $path -PathType Leaf)) { Fail 'Файл ключа подписи не найден.' }
 }
 
 if ($Drill) { Write-Host 'Учения: рабочий сервер не затрагивается, бот и сторож DuckDNS на новом сервере будут выключены.' -ForegroundColor Yellow }
@@ -146,9 +159,26 @@ Step '5/5 Переезд (5–10 минут)'
 Write-Host '  Сервер попросит закрытый ключ age: вставьте строку AGE-SECRET-KEY-1… (или все три строки'
 Write-Host '  из менеджера паролей) — правый щелчок или Ctrl+V — и нажмите Enter. На экране ключ не появится.'
 $flags = if ($Drill) { '--drill' } else { '--yes' }
+if ($AllowUnsignedBackup) { $flags += ' --allow-unsigned-backup' }
+if ($BackupPublicKeyFile) {
+  $pub = (Resolve-Path -LiteralPath $BackupPublicKeyFile).Path
+  & scp @opts -q $pub "${target}:$RemoteBackupPub"
+  if ($LASTEXITCODE -ne 0) { Fail 'Не удалось передать открытый ключ подписи.' }
+  $flags += " --backup-public-key-file $RemoteBackupPub"
+}
+if ($BackupSigningKeyFile -and !$Drill) {
+  $signer = (Resolve-Path -LiteralPath $BackupSigningKeyFile).Path
+  $secret = [System.IO.File]::ReadAllText($signer).Trim()
+  if ($secret -notmatch '^[A-Za-z0-9+/]{64}$') { Fail 'Нужен закрытый ключ Ed25519 в формате PKCS#8 DER base64.' }
+  $secret | & ssh @opts $target "umask 077; cat > $RemoteBackupSigner"
+  $sent = $LASTEXITCODE
+  Remove-Variable secret
+  if ($sent -ne 0) { Fail 'Не удалось передать закрытый ключ подписи.' }
+  $flags += " --backup-signing-key-file $RemoteBackupSigner"
+}
 & ssh -t @opts $target "bash ~/sub-website/server/scripts/restore.sh $flags $RemoteBackup"
 $code = $LASTEXITCODE
-& ssh @opts $target "rm -f $RemoteBackup" 2>$null
+& ssh @opts $target "rm -f $RemoteBackup $RemoteBackupPub $RemoteBackupSigner" 2>$null
 if ($code -ne 0) {
   Fail 'Переезд остановился — причина в сообщениях выше. Старый сервер не тронут. Запустите скрипт снова; если повторится — пришлите снимок экрана.'
 }

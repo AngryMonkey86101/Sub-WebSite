@@ -1,4 +1,5 @@
 import { test, before, after } from 'node:test';
+import { generateKeyPairSync } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
@@ -23,6 +24,11 @@ import { createTar } from '../../server/src/tar.js';
 const HAS_TOOLS = ['age', 'age-keygen', 'ssh-keygen'].every((t) => spawnSync(t, ['--version']).error?.code !== 'ENOENT');
 const OLD_IP = '45.91.201.169';
 const NEW_IP = '203.0.113.9';
+const signer = generateKeyPairSync('ed25519');
+const trustEnv = {
+  BACKUP_SIGNING_PUBLIC_KEY: signer.publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
+  BACKUP_SIGNING_KEY: signer.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64')
+};
 let dir;
 before(() => {
   dir = mkdtempSync(join(tmpdir(), 'dispatcher-migrate-'));
@@ -45,7 +51,7 @@ const open = (keyText, data) => {
 // soldout — тарифы, которые нельзя заказать (у облака появляются tariffs и check)
 async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', failAt = null, ssh = null, soldout = null, fakeAge = false, vpnSynced = true, backupAge = 0, requireApproval = false } = {}) {
   const dataDir = join(dir, name);
-  const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u@example.com', ZOMRO_PASSWORD: 'p' });
+  const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u@example.com', ZOMRO_PASSWORD: 'p', ...trustEnv });
   mkdirSync(dataDir);
   const keys = fakeAge ? { ageFile: 'fixture', sshFile: 'fixture', sshPublic: 'ssh-ed25519 fixture' } : await ensureKeys(dataDir);
   const state = createState(dataDir);
@@ -93,6 +99,7 @@ async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', f
   }
   const backups = {
     latest: () => ({ file: latestFile, size: 1, createdAt: backupCreatedAt }),
+    verify: async () => ({ createdAt: backupCreatedAt }),
     freeze: async (options) => {
       log.freezes.push(options);
       const via = options.proxy ? 'proxy' : 'direct';
@@ -404,7 +411,7 @@ test('переезд: плановый — заказ, подготовка, з�
   const steps = w.log.root.map((c) => c.script.split('\n')[0].slice(0, 40));
   const at = (re) => w.log.root.findIndex((c) => re.test(c.script));
   assert.ok(at(/authorized_keys/) < at(/git clone/) && at(/git clone/) < at(/--prepare/) && at(/--prepare/) < at(/--finish/), steps.join('\n'));
-  assert.match(w.log.root[at(/--finish/)].script, /--finish --key-file \/root\/family-vpn-migrate\/key --caddy \/root\/family-vpn-migrate\/caddy\.tar\.gz\.age \/root\/family-vpn-migrate\/backup\.tar\.gz\.age/);
+  assert.match(w.log.root[at(/--finish/)].script, /--finish --backup-public-key-file .*\/backup\.pub --backup-signing-key-file .*\/backup\.signer --key-file .*\/key --caddy .*\/caddy\.tar\.gz\.age .*\/backup\.tar\.gz\.age/);
   assert.match(w.log.root.at(-1).script, /sed -i '\/family-vpn-dispatcher-migration\/d' \/root\/\.ssh\/authorized_keys/, 'ключ диспетчера у root убран');
   assert.equal(w.log.freezes.length, 1, 'заморожен напрямую с первого раза');
 
@@ -416,15 +423,16 @@ test('переезд: плановый — заказ, подготовка, з�
 
   // на сервер — перешифрованный разовым ключом бэкап: открывается им, а ключ — не ключ диспетчера
   const up = uploads(w.log);
-  assert.deepEqual(up.map(([n]) => n), ['backup.tar.gz.age', 'key', 'backup.tar.gz.age', 'caddy.tar.gz.age', 'key']);
+  assert.deepEqual(up.map(([n]) => n), ['backup.tar.gz.age', 'key', 'backup.pub', 'backup.tar.gz.age', 'caddy.tar.gz.age', 'key', 'backup.pub', 'backup.signer']);
   const dispatcherKey = readFileSync(w.keys.ageFile, 'utf8');
   const [, firstKey] = up[1];
-  const [, finalKey] = up[4];
+  const [, finalKey] = up[5];
   assert.ok(!dispatcherKey.includes(firstKey.toString().trim()), 'закрытый ключ диспетчера на сервер не уходит');
   assert.notEqual(firstKey.toString(), finalKey.toString(), 'для каждого шага — свой разовый ключ');
   assert.deepEqual(open(firstKey.toString(), up[0][1]).stdout, w.plainLatest, '--prepare — с последним часовым бэкапом');
-  assert.deepEqual(open(finalKey.toString(), up[2][1]).stdout, w.plainFinal, '--finish — с финальным бэкапом заморозки');
-  assert.equal(open(finalKey.toString(), up[3][1]).stdout.toString(), 'CADDY-CERTS');
+  assert.deepEqual(open(finalKey.toString(), up[3][1]).stdout, w.plainFinal, '--finish — с финальным бэкапом заморозки');
+  assert.equal(open(finalKey.toString(), up[4][1]).stdout.toString(), 'CADDY-CERTS');
+  assert.equal(up[7][1].toString(), trustEnv.BACKUP_SIGNING_KEY);
 
   // итог: рабочий сервер не в учёте брошенных, расписание отсчитывается от этого переезда
   assert.deepEqual(w.orders.list(), []);
@@ -484,8 +492,8 @@ test('переезд: старый сервер мёртв совсем — с �
   const finish = w.log.root.find((c) => /--finish/.test(c.script)).script;
   assert.ok(!finish.includes('--caddy'));
   const up = uploads(w.log);
-  assert.deepEqual(up.map(([n]) => n), ['backup.tar.gz.age', 'key', 'backup.tar.gz.age', 'key']);
-  assert.deepEqual(open(up[3][1].toString(), up[2][1]).stdout, w.plainLatest);
+  assert.deepEqual(up.map(([n]) => n), ['backup.tar.gz.age', 'key', 'backup.pub', 'backup.tar.gz.age', 'key', 'backup.pub', 'backup.signer']);
+  assert.deepEqual(open(up[4][1].toString(), up[3][1]).stdout, w.plainLatest);
   assert.ok(w.log.notes.some((t) => /Старый сервер не отвечает ни из РФ, ни из-за рубежа — переезжаю с последнего бэкапа/.test(t)));
 });
 

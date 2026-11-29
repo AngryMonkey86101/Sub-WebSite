@@ -1,5 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +13,11 @@ import { loadConfig, ConfigError } from '../src/config.js';
 // услуги, тарифы, образы ОС, заказ, смена пароля, удаление, баланс. Плюс очередь на удаление.
 
 const KEY = 'aeza-test-key';
+const signer = generateKeyPairSync('ed25519');
+const backupEnv = {
+  BACKUP_SIGNING_PUBLIC_KEY: signer.publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
+  BACKUP_SIGNING_KEY: signer.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64')
+};
 const hostTrust = { verified: () => ({ file: 'verified-host', publicKey: 'fixture' }) };
 let dir;
 before(() => {
@@ -234,7 +240,7 @@ test('переезд: Zomro не собрала сервер — заказ уд
   const { mkdirSync, writeFileSync } = await import('node:fs');
   const dataDir = join(dir, 'fallback');
   mkdirSync(dataDir, { recursive: true });
-  const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u', ZOMRO_PASSWORD: 'p', AEZA_API_KEY: KEY, AEZA_PRODUCT: '41' });
+  const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u', ZOMRO_PASSWORD: 'p', AEZA_API_KEY: KEY, AEZA_PRODUCT: '41', ...backupEnv });
   const state = createState(dataDir);
   let clock = Date.UTC(2026, 10, 14, 9, 0);
   const now = () => clock;
@@ -256,7 +262,7 @@ test('переезд: Zomro не собрала сервер — заказ уд
   const migration = createMigration({
     hostTrust,
     config, keys: { sshPublic: 'ssh-ed25519 AAAA family-vpn-dispatcher', sshFile: '/k', ageFile: '/a' }, state, clouds: { zomro, aeza }, orders,
-    backups: { latest: () => ({ file: join(dataDir, 'latest.age') }) },
+    backups: { latest: () => ({ file: join(dataDir, 'latest.age') }), verify: async () => ({ createdAt: now() }) },
     monitor: { probeServer: async () => ({ ok: true, ip: '77.1.2.3' }) },
     notify: async (t) => notes.push(t),
     // проверка готовности SSH проходит, первая настоящая команда — стоп
@@ -291,11 +297,11 @@ test('автоматический переезд — без хостеров «
     removeWhenReady: async () => true
   });
   const run = (env, options) => {
-    const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u', ZOMRO_PASSWORD: 'p', AEZA_API_KEY: KEY, AEZA_PRODUCT: '41', ...env });
+    const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u', ZOMRO_PASSWORD: 'p', AEZA_API_KEY: KEY, AEZA_PRODUCT: '41', ...backupEnv, ...env });
     const m = createMigration({
       hostTrust,
       config, keys: {}, state: createState(dataDir), clouds: { zomro: make('zomro'), aeza: make('aeza') }, orders: createOrders(dataDir),
-      backups: { latest: () => ({ file: join(dataDir, 'latest.age'), createdAt: Date.now() }) }, monitor: { probeServer: async () => ({ ok: false, reason: 'заблокирован' }) },
+      backups: { latest: () => ({ file: join(dataDir, 'latest.age') }), verify: async () => ({ createdAt: Date.now() }) }, monitor: { probeServer: async () => ({ ok: false, reason: 'заблокирован' }) },
       notify: async () => {}, run: async () => ({ code: 1 }), lookup: async () => ({ address: '77.1.2.3' }), wait: async () => {}, tcp: async () => true, out: () => {}
     });
     return m.migrate(options);
@@ -348,7 +354,7 @@ async function cancelWorld(name, mode) {
   const { mkdirSync, writeFileSync } = await import('node:fs');
   const dataDir = join(dir, name);
   mkdirSync(dataDir, { recursive: true });
-  const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u', ZOMRO_PASSWORD: 'p', AEZA_API_KEY: KEY, AEZA_PRODUCT: '41' });
+  const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u', ZOMRO_PASSWORD: 'p', AEZA_API_KEY: KEY, AEZA_PRODUCT: '41', ...backupEnv });
   let clock = Date.UTC(2026, 10, 14, 9, 0);
   const now = () => clock;
   const wait = async (ms) => { clock += ms; };
@@ -377,7 +383,7 @@ async function cancelWorld(name, mode) {
   const migration = createMigration({
     hostTrust,
     config, keys: { sshPublic: 'ssh-ed25519 AAAA family-vpn-dispatcher', sshFile: '/k', ageFile: '/a' }, state: createState(dataDir), clouds: { zomro, aeza }, orders, cancel,
-    backups: { latest: () => ({ file: join(dataDir, 'latest.age') }) },
+    backups: { latest: () => ({ file: join(dataDir, 'latest.age') }), verify: async () => ({ createdAt: now() }) },
     monitor: { probeServer: async () => ({ ok: true, ip: '77.1.2.3' }) },
     notify: async (t) => notes.push(t),
     // проверка готовности SSH проходит, первая настоящая команда — стоп

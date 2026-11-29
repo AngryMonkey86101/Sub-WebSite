@@ -1,6 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, statSync, chmodSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
@@ -9,6 +9,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { createTar } from '../src/tar.js';
+import { signedFiles, signingPublicKey } from '../src/backupManifest.js';
 import { openDatabase } from '../src/db.js';
 import { main } from '../src/cli.js';
 import { startFakeAmnezia } from './fakeAmnezia.js';
@@ -126,7 +127,7 @@ test('CLI restore-vpn: ключи сервера из бэкапа — в amnezi
 
 const STUB = (body) => `#!/usr/bin/env bash\necho "$(basename "$0") $*" >> "$CALLS"\n${body}\nexit 0\n`;
 
-function prepare(name, { publicKey = SERVER_KEY } = {}) {
+function prepare(name, { publicKey = SERVER_KEY, unsigned = false } = {}) {
   const root = join(dir, name);
   const bin = join(root, 'bin');
   mkdirSync(bin, { recursive: true });
@@ -137,14 +138,23 @@ function prepare(name, { publicKey = SERVER_KEY } = {}) {
   const keyText = readFileSync(keyFile, 'utf8');
   const recipient = keyText.match(/public key: (age1\w+)/)[1];
   const secret = keyText.match(/AGE-SECRET-KEY-1\w+/)[0];
-  const sqlite = randomBytes(4096);
+  const sqlitePath = join(root, 'portal.sqlite');
+  openDatabase(sqlitePath).close();
+  const sqlite = readFileSync(sqlitePath);
+  const signer = generateKeyPairSync('ed25519').privateKey;
+  const trustFile = join(root, 'backup.pub');
+  writeFileSync(trustFile, signingPublicKey(signer));
+  const bundle = randomBytes(16).toString('hex');
+  const envelope = (files, kind, id = bundle) => gzipSync(createTar(signedFiles(files, {
+    key: unsigned ? null : signer, kind, bundle: id, portalHost: 'm2pr7x.duckdns.org', at: Date.UTC(2026, 10, 1)
+  })));
   const env = 'PORTAL_HOST=m2pr7x.duckdns.org\nVPN_HOST=k4tq9v.duckdns.org\nKEY_ENCRYPTION_KEY=kek\nSERVER_ID=srv-uuid\nTELEGRAM_BOT_TOKEN=7000000001:bot\nDUCKDNS_TOKEN=duck\nYOOKASSA_SHOP_ID=123456\nYOOKASSA_SECRET_KEY=live_secret\nDISPATCHER_SSH_KEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl family-vpn-dispatcher\nDOCKER_GID=\nDOCKER_API_VERSION=\n';
-  const archive = gzipSync(createTar([
+  const archive = envelope([
     { name: 'README.txt', data: 'бэкап' },
     { name: 'env', data: env },
     { name: 'amnezia.json', data: JSON.stringify(AMNEZIA_JSON) },
     { name: 'portal.sqlite', data: sqlite }
-  ]));
+  ], 'portal');
   const encrypted = spawnSync('age', ['-r', recipient], { input: archive });
   const backup = join(root, 'family-vpn-2026-11-01.tar.gz.age');
   writeFileSync(backup, encrypted.stdout);
@@ -172,10 +182,10 @@ case "$*" in
     cat > "$OUT/restore-input.json"; echo "Ключи сервера VPN восстановлены: клиентов 2 из 2 в бэкапе" ;;
   "compose --ansi never run --rm --no-deps -T -u root --entrypoint sh -v "*" caddy -c "*)
     # сертификаты Caddy: что увидит контейнер в /restore
-    while [ $# -gt 0 ]; do [ "$1" = "-v" ] && cp "\${2%%:*}/caddy.tar.gz" "$OUT/caddy.tar.gz"; shift; done ;;
+    while [ $# -gt 0 ]; do [ "$1" = "-v" ] && cp "\${2%%:*}/caddy/certificates/x.crt" "$OUT/cert.crt"; shift; done ;;
   "compose --ansi never exec -T portal node --disable-warning=ExperimentalWarning src/cli.js duckdns") echo "⚠️ Имя DuckDNS указывает не на этот сервер" ;;
   "exec amnezia-awg2 awg show awg0 public-key") echo "$FAKE_PUBLIC_KEY" ;;
-  "exec amnezia-awg2 awg show awg0 peers") printf '%s\\n' \${FAKE_PEERS:-a b c d} ;;
+  "exec amnezia-awg2 awg show awg0 peers") printf '%s\\n' \${FAKE_PEERS:-peer-a peer-b peer-c peer-d} ;;
   "volume inspect -f {{.Mountpoint}} family-vpn_data") mkdir -p "$OUT/volume"; echo "$OUT/volume" ;;
   "compose --ansi never run --rm --no-deps -T -u root"*)
     # база из бэкапа: что именно увидит контейнер в /restore
@@ -193,7 +203,7 @@ esac`);
   writeFileSync(calls, '');
 
   function run(input, flags = [], extraEnv = {}) {
-    const res = spawnSync('bash', [SCRIPT, ...flags, backup], {
+    const res = spawnSync('bash', [SCRIPT, '--backup-public-key-file', trustFile, ...flags, backup], {
       input,
       env: {
         ...process.env,
@@ -219,7 +229,7 @@ esac`);
       calls: readFileSync(calls, 'utf8').split('\n').filter(Boolean)
     };
   }
-  return { root, secret, recipient, sqlite, sock, out, run, app: join(root, 'home', 'deploy', 'family-vpn'), work: join(root, 'work') };
+  return { root, secret, recipient, trustFile, envelope, sqlite, sock, out, run, app: join(root, 'home', 'deploy', 'family-vpn'), work: join(root, 'work') };
 }
 
 const indexOf = (calls, pattern) => calls.findIndex((line) => pattern.test(line));
@@ -400,6 +410,23 @@ test('restore.sh: shellcheck без замечаний', { skip: spawnSync('shel
   assert.equal(res.status, 0, res.stdout.toString());
 });
 
+test('restore.sh: доверенный ключ обязателен для подписанного архива, старый архив требует явного режима', { skip: !HAS_AGE && 'нет программы age' }, () => {
+  const signed = prepare('backup-wrong-signer');
+  writeFileSync(signed.trustFile, signingPublicKey(generateKeyPairSync('ed25519').privateKey));
+  const wrong = signed.run(`${signed.secret}\n`, ['--drill']);
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.stderr, /подпись манифеста не прошла/);
+  assert.equal(indexOf(wrong.calls, /restore-vpn$/), -1);
+  assert.equal(existsSync(signed.work), false);
+
+  const old = prepare('backup-unsigned', { unsigned: true });
+  const refused = old.run(`${old.secret}\n`, ['--drill']);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /архив без подписи/);
+  const manual = old.run(`${old.secret}\n`, ['--drill', '--allow-unsigned-backup']);
+  assert.equal(manual.status, 0, manual.stderr + manual.stdout);
+});
+
 test('restore.sh --prepare / --finish: плановая смена — заранее AmneziaWG, после заморозки старого — портал и имена', { skip: !HAS_AGE && 'нет программы age' }, () => {
   const t = prepare('rotation');
   const keyFile = () => {
@@ -428,7 +455,7 @@ test('restore.sh --prepare / --finish: плановая смена — зара�
   // завершение: финальный бэкап и сертификаты Caddy, без вопросов и без повторной установки программ
   const caddyFile = join(t.root, 'caddy.tar.gz.age');
   const caddyTar = gzipSync(createTar([{ name: 'caddy/certificates/x.crt', data: 'CERT' }]));
-  writeFileSync(caddyFile, spawnSync('age', ['-r', t.recipient], { input: caddyTar }).stdout);
+  writeFileSync(caddyFile, spawnSync('age', ['-r', t.recipient], { input: t.envelope([{ name: 'caddy.tar.gz', data: caddyTar }], 'caddy') }).stdout);
   writeFileSync(join(t.root, 'calls.log'), '');
   key = keyFile();
   res = t.run('', ['--finish', '--key-file', key, '--caddy', caddyFile]);
@@ -438,8 +465,8 @@ test('restore.sh --prepare / --finish: плановая смена — зара�
   assert.match(res.stdout, /Сервер подготовлен заранее/);
   assert.equal(indexOf(calls, /^apt-get update/), -1, 'программы уже стоят');
   assert.deepEqual(readFileSync(join(t.out, 'restored.sqlite')), t.sqlite, 'база — из финального бэкапа');
-  assert.deepEqual(readFileSync(join(t.out, 'caddy.tar.gz')), caddyTar, 'сертификаты Caddy — со старого сервера');
-  const order = [/restore-vpn$/, /up -d portal$/, /duckdns --takeover$/, /caddy -c tar -xzf/, /up -d caddy$/].map((p) => indexOf(calls, p));
+  assert.equal(readFileSync(join(t.out, 'cert.crt'), 'utf8'), 'CERT', 'сертификаты Caddy — со старого сервера');
+  const order = [/restore-vpn$/, /up -d portal$/, /duckdns --takeover$/, /caddy -c cp -a/, /up -d caddy$/].map((p) => indexOf(calls, p));
   assert.ok(order.every((i) => i >= 0), JSON.stringify(order));
   assert.deepEqual([...order].sort((a, b) => a - b), order, 'сертификаты — до запуска Caddy, Caddy — после имён');
   assert.equal(existsSync(join(t.app, '.prepared')), false, 'отметка подготовки снята');

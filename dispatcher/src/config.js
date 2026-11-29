@@ -1,4 +1,5 @@
 // Настройки диспетчера из переменных окружения (dispatcher/.env.example)
+import { loadBackupTrust } from './backupTrust.js';
 
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
@@ -86,9 +87,16 @@ function loadConfig(env = process.env) {
   if (!/^[\w./-]{1,100}$/.test(repoRef)) throw new ConfigError('REPO_REF: ветка или тег');
   const rotationAt = env.ROTATION_TIME?.trim() || '04:00';
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(rotationAt)) throw new ConfigError('ROTATION_TIME: время по Москве, например 04:00');
+  let backupTrust;
+  try {
+    backupTrust = loadBackupTrust(env);
+  } catch {
+    throw new ConfigError('Проверьте BACKUP_SIGNING_PUBLIC_KEY и BACKUP_SIGNING_KEY: нужна согласованная пара Ed25519 в формате DER base64');
+  }
 
   return {
     portalHost,
+    backupTrust,
     // плановая смена сервера (schedule.js): раз в everyDays дней в at по Москве, новый сервер —
     // за overlapHours часов до неё
     // переезд (migrate.js): откуда новый сервер берёт код и сколько держать старый после переезда

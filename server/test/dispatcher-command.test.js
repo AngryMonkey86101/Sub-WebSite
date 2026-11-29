@@ -32,9 +32,9 @@ function setup(name) {
 echo "$*" >> "$CALLS"
 case "$*" in
   "compose --ansi never exec -T portal node --disable-warning=ExperimentalWarning src/cli.js backup --stdout") printf 'BACKUP-LIVE' ;;
-  "compose --ansi never run --rm --no-deps -T portal node --disable-warning=ExperimentalWarning src/cli.js backup --stdout") printf 'BACKUP-FROZEN' ;;
+  "compose --ansi never run --rm --no-deps -T portal node --disable-warning=ExperimentalWarning src/cli.js backup --stdout"*) printf 'BACKUP-FROZEN' ;;
   "compose --ansi never run --rm --no-deps -T --entrypoint tar caddy czf - -C /data .") printf 'CADDY-CERTS' ;;
-  "compose --ansi never run --rm --no-deps -T --entrypoint age portal"*) printf 'AGE[%s]:' "$*"; cat ;;
+  *" src/cli.js backup-caddy --stdout --bundle "*) printf 'SEALED:'; cat ;;
   *" src/cli.js relay") printf 'RELAY[%s]:' "$4"; cat ;;
 esac
 `);
@@ -78,13 +78,16 @@ test('dispatcher-command.sh: freeze — сначала остановка, по�
   assert.equal(readFileSync(join(out, 'backup.tar.gz.age'), 'utf8'), 'BACKUP-FROZEN');
   assert.equal(
     readFileSync(join(out, 'caddy.tar.gz.age'), 'utf8'),
-    `AGE[compose --ansi never run --rm --no-deps -T --entrypoint age portal -r ${ADMIN} -r ${DISPATCHER}]:CADDY-CERTS`,
-    'сертификаты зашифрованы обоими ключами из .env'
+    'SEALED:CADDY-CERTS',
+    'сертификаты проходят через CLI портала'
   );
   const log = t.log();
   const at = (pattern) => log.findIndex((line) => pattern.test(line));
   assert.ok(at(/^compose --ansi never stop portal caddy$/) >= 0);
-  assert.ok(at(/^compose --ansi never stop portal caddy$/) < at(/backup --stdout$/), 'портал остановлен до финального бэкапа');
+  assert.ok(at(/^compose --ansi never stop portal caddy$/) < at(/backup --stdout --bundle /), 'портал остановлен до финального бэкапа');
+  const bundle = log.find((line) => / backup --stdout --bundle /.test(line)).split(' ').at(-1);
+  assert.match(bundle, /^[0-9a-f]{32}$/);
+  assert.ok(log.some((line) => line.endsWith(`backup-caddy --stdout --bundle ${bundle}`)));
   assert.ok(!log.some((line) => /stop .*amnezia|awg/.test(line)), 'AmneziaWG и amnezia-api не трогаются');
   assert.ok(existsSync(join(t.app, '.frozen')));
   assert.equal(t.run('status').stdout.toString(), 'frozen\n');

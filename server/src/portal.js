@@ -2,6 +2,7 @@ import { transaction } from './db.js';
 import { sha256, newToken, newMemberCode, encryptSecret, decryptSecret } from './crypto.js';
 import { hostOfKey, isIpAddress, clientOfKey, withName } from './vpnKey.js';
 import { wgAllowed, setPeerAllowed } from './amnezia.js';
+import { vpnChanges } from './vpnSnapshot.js';
 import { LIMITS, PROTOCOLS, PLATFORMS, BRAND } from './config.js';
 
 // Логика портала без HTTP: её используют и сайт, и команды CLI.
@@ -19,6 +20,7 @@ class PortalError extends Error {
 const UNAVAILABLE = 'Сервер VPN сейчас не отвечает. Попробуйте через несколько минут.';
 
 function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
+  const changes = vpnChanges(db);
   const q = {
     memberById: db.prepare('SELECT * FROM members WHERE id = ?'),
     memberByCode: db.prepare('SELECT * FROM members WHERE code = ?'),
@@ -645,10 +647,7 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
 
   // Периодическая уборка: истёкшие приглашения и брошенные ключи. Брошенный — процесс упал
   // посреди создания ключа; если клиент успел появиться на сервере, он удаляется по имени.
-  async function sweep() {
-    q.deleteExpiredInvites.run(now());
-    const stale = q.stalePending.all(now() - LIMITS.pendingTtl);
-    if (!stale.length) return 0;
+  const cleanPending = changes.track(async (stale) => {
     const clients = await amnezia.listClients();
     for (const device of stale) {
       const member = q.memberById.get(device.member_id);
@@ -660,7 +659,15 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
       log('pending_cleaned', member.code, String(device.number));
     }
     return stale.length;
+  });
+
+  async function sweep() {
+    q.deleteExpiredInvites.run(now());
+    const stale = q.stalePending.all(now() - LIMITS.pendingTtl);
+    return stale.length ? cleanPending(stale) : 0;
   }
+
+  const repair = changes.track(repairKeys);
 
   return {
     createMember,
@@ -674,18 +681,18 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
     memberById: (id) => q.memberById.get(id) ?? null,
     rotateAccessToken,
     devicesOf,
-    addDevice,
+    addDevice: changes.track(addDevice),
     deviceOf,
     deviceKey,
-    revokeDevice,
-    setPaused,
-    setDeviceEnabled,
-    dropDevice,
+    revokeDevice: changes.track(revokeDevice),
+    setPaused: changes.track(setPaused),
+    setDeviceEnabled: changes.track(setDeviceEnabled),
+    dropDevice: changes.track(dropDevice),
     slotsOf,
-    pauseAll,
-    resumeAll,
-    repairKeys,
-    deleteMember,
+    pauseAll: changes.track(pauseAll),
+    resumeAll: changes.track(resumeAll),
+    repairKeys: (options) => options?.apply === false ? repairKeys(options) : repair(options),
+    deleteMember: changes.track(deleteMember),
     setDeviceLimit,
     listMembers,
     serverKeys,
@@ -693,6 +700,7 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
     recentEvents,
     qrCodes,
     sweep,
+    waitForVpnChanges: changes.idle,
     clientName
   };
 }

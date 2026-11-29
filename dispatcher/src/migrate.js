@@ -234,9 +234,15 @@ function createMigration({ config, keys, state, plannedState, handover = createS
   async function restore(server, mode, sealed, beforeRun = () => {}) {
     for (const [name, data] of Object.entries(sealed.files)) await upload(server, name, data);
     await upload(server, 'key', Buffer.from(sealed.key));
+    await upload(server, 'backup.pub', Buffer.from(config.backupTrust.publicKey));
+    let signer = '';
+    if (mode === '--finish') {
+      await upload(server, 'backup.signer', Buffer.from(config.backupTrust.signingKey));
+      signer = ` --backup-signing-key-file ${WORK}/backup.signer`;
+    }
     const caddy = sealed.files['caddy.tar.gz.age'] ? `--caddy ${WORK}/caddy.tar.gz.age ` : '';
     beforeRun();
-    const output = await root(server, `NO_COLOR=1 bash /root/sub-website/server/scripts/restore.sh ${mode} --key-file ${WORK}/key ${caddy}${WORK}/backup.tar.gz.age; code=$?; rm -rf ${WORK}; exit $code`, `restore.sh ${mode}`, {
+    const output = await root(server, `NO_COLOR=1 bash /root/sub-website/server/scripts/restore.sh ${mode} --backup-public-key-file ${WORK}/backup.pub${signer} --key-file ${WORK}/key ${caddy}${WORK}/backup.tar.gz.age; code=$?; rm -rf ${WORK}; exit $code`, `restore.sh ${mode}`, {
       timeoutMs: 45 * MIN, onlyBeforeCommand: mode === '--finish'
     });
     for (const line of output.split('\n').filter((l) => /✓|⚠|✗|▶/.test(l)).slice(-12)) say(`  ${line.trim()}`);
@@ -479,6 +485,9 @@ function createMigration({ config, keys, state, plannedState, handover = createS
     if (allowStaleBackup && (automatic || planned)) throw new MigrationError('старый бэкап можно подтвердить только в ручном переезде');
     only = providers ?? (automatic ? config.autoProviders : null);
     if (automatic && !providerList().length) throw new MigrationError(`Для автоматического переезда нет хостера в режиме auto (сейчас: ${config.providers.map((n) => `${NAMES[n]} — ${config.modes[n]}`).join(', ') || 'ни одного'})`);
+    if (!config.backupTrust?.publicKey || !config.backupTrust.signingKey) {
+      throw new MigrationError('до заказа VPS настройте BACKUP_SIGNING_PUBLIC_KEY и BACKUP_SIGNING_KEY на диспетчере');
+    }
     if (!providerList().length) throw new MigrationError('Хостер не настроен: впишите в .env ZOMRO_USER и ZOMRO_PASSWORD или AEZA_API_KEY');
     lock({ newMigration: true, resumeSsh });
     let server = null;
@@ -526,7 +535,11 @@ function createMigration({ config, keys, state, plannedState, handover = createS
       state.set('migration', { phase: 'start', reason, startedAt: started, updatedAt: now(), error: null, ...(job?.server ? { server: job.server.name, provider: job.server.provider, ip: job.server.ip } : {}) });
       const latest = backups.latest();
       if (!latest && !finishPlanned) throw new MigrationError('На диспетчере нет ни одного бэкапа — переезжать не с чего');
-      if (automatic && !finishPlanned) checkRecoveryBackup(latest, false);
+      const preparedBackup = finishPlanned ? null : readFileSync(latest.file);
+      if (preparedBackup) {
+        const { createdAt } = await backups.verify(preparedBackup, { requireSigned: true });
+        if (automatic) checkRecoveryBackup({ ...latest, createdAt }, false);
+      }
       const oldIp = await resolves();
       if (resume && (oldIp !== resume.oldIp || !providerList().includes(resume.server.provider))) {
         throw new MigrationError('исходный сервер или список хостеров изменился за время подтверждения SSH');
@@ -562,7 +575,7 @@ function createMigration({ config, keys, state, plannedState, handover = createS
         phase('prepare');
         await bootstrap(server);
         say('Подготовка нового сервера (restore.sh --prepare)…');
-        await restore(server, '--prepare', await reseal({ 'backup.tar.gz.age': readFileSync(latest.file) }));
+        await restore(server, '--prepare', await reseal({ 'backup.tar.gz.age': preparedBackup }));
         say('✓ Новый сервер подготовлен: AmneziaWG с прежними ключами');
         if (planned) {
           const expiresAt = Math.max(now(), job.at) + 2 * HOUR;
@@ -611,10 +624,12 @@ function createMigration({ config, keys, state, plannedState, handover = createS
         if (!unreachableFromBoth) throw new MigrationError('итог заморозки неизвестен. Перед восстановлением проверьте старый портал');
         saveHandover({ freezeState: 'unreachable' });
         const recovery = backups.latest() ?? latest;
-        const snapshot = checkRecoveryBackup(recovery, allowStaleBackup);
+        const archive = readFileSync(recovery.file);
+        const { createdAt } = await backups.verify(archive, { requireSigned: true });
+        const snapshot = checkRecoveryBackup({ ...recovery, createdAt }, allowStaleBackup);
         say(`⚠️ Старый сервер не отвечает — переезжаю с последнего бэкапа: ${snapshot}`);
         await notify(`⚠️ Старый сервер не отвечает ни из РФ, ни из-за рубежа — переезжаю с последнего бэкапа: ${snapshot}. После переноса сверьте платежи, участников и VPN-ключи за пропущенный период.`);
-        sealed = await reseal({ 'backup.tar.gz.age': readFileSync(recovery.file) });
+        sealed = await reseal({ 'backup.tar.gz.age': archive });
       }
 
       // 4. портал, имена, Caddy — на новом
