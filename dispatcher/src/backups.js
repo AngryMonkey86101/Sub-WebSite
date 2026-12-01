@@ -15,8 +15,8 @@ import { verifyBackupPayload } from './backupTrust.js';
 const MAGIC = 'age-encryption.org/v1\n';
 // после неудачи следующая попытка — не раньше чем через 10 минут
 const RETRY = 10 * 60 * 1000;
-const NO_CONNECTION = /^ssh: connect to host \S+ port \d+: (Connection refused|Connection timed out|No route to host|Network is unreachable)\r?$/m;
-const NO_TUNNEL = /^channel \d+: open failed: connect failed: (Connection refused|Connection timed out|No route to host|Network is unreachable)\r?$/m;
+const NO_CONNECTION = /^ssh: connect to host \S+ port \d+: (Connection refused|(?:Connection|Operation) timed out|No route to host|Network is unreachable)\r?$/m;
+const NO_TUNNEL = /^channel \d+: open failed: connect failed: (Connection refused|(?:Connection|Operation) timed out|No route to host|Network is unreachable)\r?$/m;
 
 const pad = (n) => String(n).padStart(2, '0');
 function stamp(ms) {
@@ -58,7 +58,7 @@ function sshReason(res, host) {
   }
   if (/Permission denied/i.test(text)) return 'сервер не принял ключ диспетчера — на сервере нужен DISPATCHER_SSH_KEY и install-dispatcher-key.sh (dispatcher/README.md)';
   if (/Could not resolve hostname/i.test(text)) return `имя ${host} не находится`;
-  if (/Connection timed out|Connection refused|No route to host|Network is unreachable|Connection reset|closed by remote host/i.test(text)) return 'нет связи с сервером по SSH';
+  if (/(?:Connection|Operation) timed out|Connection refused|No route to host|Network is unreachable|Connection reset|closed by remote host/i.test(text)) return 'нет связи с сервером по SSH';
   const line = text.trim().split('\n').filter(Boolean).at(-1);
   return line ? `ssh: ${line.slice(0, 200)}` : `ssh завершился с кодом ${res.code}`;
 }

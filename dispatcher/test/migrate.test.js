@@ -571,6 +571,33 @@ test('переезд: сбой подготовки — старый не тро
 
 // ssh не дошёл до сервера: команда не выполнялась
 const REFUSED = { code: 255, stdout: Buffer.alloc(0), stderr: 'ssh: connect to host 203.0.113.9 port 22: Connection refused\r\n' };
+const OPERATION_TIMEOUT = { ...REFUSED, stderr: `ssh: connect to host ${NEW_IP} port 22: Operation timed out\n` };
+
+test('аварийный переезд: Operation timed out при установке ключа повторяется на том же VPS', async () => {
+  let attempts = 0;
+  const w = await world('bootstrap-operation-timeout', {
+    fakeAge: true, probe: 'down', freeze: 'none',
+    ssh: (script) => script.includes('chmod 600 /root/.ssh/authorized_keys') && ++attempts === 1 ? OPERATION_TIMEOUT : undefined
+  });
+  const result = await w.migration.migrate({ automatic: true, reason: 'аварийный' });
+  assert.equal(result.ok, true);
+  assert.equal(attempts, 2);
+  assert.equal(w.log.orders.length, 1);
+  assert.deepEqual(w.log.removed, []);
+  assert.ok(w.log.out.some((line) => /Operation timed out.*повторяю/.test(line)));
+});
+
+test('переезд: Operation timed out разрешает повтор переключения до отправки команды', async () => {
+  let attempts = 0;
+  const w = await world('finish-operation-timeout', {
+    fakeAge: true,
+    ssh: (script) => /restore\.sh --finish/.test(script) && ++attempts === 1 ? OPERATION_TIMEOUT : undefined
+  });
+  const result = await w.migration.migrate();
+  assert.equal(result.ok, true);
+  assert.equal(attempts, 2);
+  assert.deepEqual(w.log.unfreezes, []);
+});
 
 test('переезд: сразу после сборки сервер перезагрузился — SSH ждём, prepare повторяем, сервер не удаляем', { skip: !HAS_TOOLS && 'нет age' }, async () => {
   // 22.11.2026: «Сервер готов» через минуту, загрузки прошли, а restore.sh --prepare — Connection refused

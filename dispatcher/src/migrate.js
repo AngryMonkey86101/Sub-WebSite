@@ -128,10 +128,10 @@ function createMigration({ config, keys, state, plannedState, handover = createS
   // ssh упал, не дойдя до команды: сервер не принял соединение. У нового сервера так бывает в первые
   // минуты — первая загрузка образа кончается перезагрузкой или перезапуском sshd (cloud-init ставит
   // обновления). Команда при этом не выполнялась — повторить её можно, не боясь сделать дважды.
-  const UNREACHABLE = /connect to host \S+ port \d+: (Connection refused|Connection timed out|No route to host|Network is unreachable)|kex_exchange_identification|ssh_exchange_identification|Connection (reset|closed) by \S+ port \d+|Connection timed out during banner exchange/i;
+  const UNREACHABLE = /connect to host \S+ port \d+: (Connection refused|(?:Connection|Operation) timed out|No route to host|Network is unreachable)|kex_exchange_identification|ssh_exchange_identification|Connection (reset|closed) by \S+ port \d+|Connection timed out during banner exchange/i;
   const unreachable = (res) => res.code === 255 && UNREACHABLE.test(String(res.stderr ?? ''));
   const beforeSshCommand = (res) => res.code === 255 && !res.timedOut && !res.stdout?.length &&
-    /^(?:ssh: connect to host \S+ port \d+: (?:Connection refused|Connection timed out|No route to host|Network is unreachable)|(?:kex_exchange_identification|ssh_exchange_identification): .+|Connection timed out during banner exchange)\r?$/im.test(String(res.stderr ?? ''));
+    /^(?:ssh: connect to host \S+ port \d+: (?:Connection refused|(?:Connection|Operation) timed out|No route to host|Network is unreachable)|(?:kex_exchange_identification|ssh_exchange_identification): .+|Connection timed out during banner exchange)\r?$/im.test(String(res.stderr ?? ''));
   const why = (res) => String(res.stderr ?? '').trim().split('\n').filter(Boolean).at(-1) ?? `код ${res.code}`;
   const reconnectMs = (server) => config[server.provider]?.sshTimeout ?? 15 * MIN;
 
@@ -156,7 +156,7 @@ function createMigration({ config, keys, state, plannedState, handover = createS
       if (!retryable(res) || now() >= deadline) return res;
       say(`  SSH ${server.ip} не принял соединение (${why(res)}) — жду, пока сервер поднимется, и повторяю`);
       touch();
-      await waitPort(server, deadline);
+      if (!(await waitPort(server, deadline)) || now() >= deadline) return res;
     }
   }
 
