@@ -91,7 +91,7 @@ function shape(x) {
 
 // settings — config.zomro: { url, user, password, pricelist, datacenter, os }
 function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(), wait = sleep }) {
-  const zomro = createZomro({ settings, fetch });
+  const zomro = createZomro({ settings, fetch, wait });
 
   async function servers() {
     return (await zomro.list('instances')).map(shape);
@@ -141,16 +141,29 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
     for (;;) {
       // отмена ожидания (cancel.js): бросает CancelledError
       shouldStop?.();
-      const found = (await servers()).find((s) => s.name === name);
-      if (found?.ip && found.status === 'active') return found;
-      if (progress && now() - reported >= reportMs) {
-        reported = now();
-        progress({ minutes: Math.round((now() - started) / 60000), status: found ? found.status ?? '?' : 'ещё нет в списке' });
+      let found;
+      let dnsError;
+      try {
+        found = (await servers()).find((s) => s.name === name);
+      } catch (err) {
+        if (err.code !== 'EAI_AGAIN') throw err;
+        // Заказ уже принят. Временно недоступен только опрос API.
+        dnsError = err;
       }
-      if (now() >= deadline) {
+      if (found?.ip && found.status === 'active') return found;
+      const checkedAt = now();
+      if (progress && checkedAt - reported >= reportMs) {
+        reported = checkedAt;
+        const status = dnsError?.message ?? (found ? found.status ?? '?' : 'ещё нет в списке');
+        progress({ minutes: Math.round((checkedAt - started) / 60000), status });
+      }
+      if (checkedAt >= deadline) {
+        if (dnsError) {
+          throw new ZomroError(`Не удалось подтвердить готовность сервера ${name} за ${Math.round(timeoutMs / 60000)} мин: ${dnsError.message}`, { code: dnsError.code });
+        }
         throw new ZomroError(found ? `Сервер ${name} не стал активным за ${Math.round(timeoutMs / 60000)} мин (состояние: ${found.status ?? '?'})` : `Сервер ${name} не появился в списке за ${Math.round(timeoutMs / 60000)} мин — заказ не прошёл? Проверьте баланс и кабинет Zomro`);
       }
-      await wait(everyMs);
+      await wait(Math.min(everyMs, deadline - checkedAt));
     }
   }
 
@@ -186,7 +199,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
   // «распродано») — из списка фильтров формы: ключ метки → её значение.
   async function tariffs() {
     const asList = (x) => (Array.isArray(x) ? x : x === undefined || x === null ? [] : [x]);
-    const first = await zomro.call('instances.order', { period: '-50' });
+    const first = await zomro.read('instances.order', { period: '-50' });
     const centers = asList(first?.slist)
       .filter((l) => l?.name === 'datacenter')
       .flatMap((l) => asList(l.val))
@@ -195,7 +208,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
     if (!centers.length) centers.push({ id: String(first?.datacenter ?? settings.datacenter), name: '' });
     const out = [];
     for (const center of centers) {
-      const doc = center.id === String(first?.datacenter) ? first : await zomro.call('instances.order', { period: '-50', datacenter: center.id });
+      const doc = center.id === String(first?.datacenter) ? first : await zomro.read('instances.order', { period: '-50', datacenter: center.id });
       const tags = new Map(asList(doc?.flist?.val).map((t) => [String(t?.key ?? ''), String(t?.value ?? t?.$ ?? '')]));
       const items = asList(doc?.list).flatMap((b) => asList(b?.elem)).filter((e) => e?.pricelist);
       for (const e of items) {
@@ -254,10 +267,10 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
 
   // как есть — для команды order-form: форма и ответ на догрузку списка образов
   async function orderFormRaw({ pricelist, datacenter }) {
-    const doc = await zomro.call('instances.order.param', formParams(pricelist, datacenter));
+    const doc = await zomro.read('instances.order.param', formParams(pricelist, datacenter));
     let sv;
     try {
-      sv = await zomro.call('instances.order.param', { ...formParams(pricelist, datacenter), sv_field: 'instances_os' });
+      sv = await zomro.read('instances.order.param', { ...formParams(pricelist, datacenter), sv_field: 'instances_os' });
     } catch (err) {
       sv = { error: err.message };
     }
@@ -265,14 +278,15 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
   }
 
   async function orderForm({ pricelist, datacenter }) {
-    const doc = await zomro.call('instances.order.param', formParams(pricelist, datacenter));
+    const doc = await zomro.read('instances.order.param', formParams(pricelist, datacenter));
     let images = imagesOf(doc);
     let source = 'form';
     if (!images.length) {
       try {
-        images = imagesOf(await zomro.call('instances.order.param', { ...formParams(pricelist, datacenter), sv_field: 'instances_os' }));
+        images = imagesOf(await zomro.read('instances.order.param', { ...formParams(pricelist, datacenter), sv_field: 'instances_os' }));
         source = 'sv_field';
-      } catch {
+      } catch (err) {
+        if (err.code === 'EAI_AGAIN') throw err;
         // догрузка не поддерживается — не беда, дальше образ купленного сервера
       }
     }
@@ -336,6 +350,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
         const os = await pickOs({ pricelist: t.pricelist, datacenter: t.datacenter, known });
         out.push({ ...t, can: true, os });
       } catch (err) {
+        if (err.code === 'EAI_AGAIN') throw err;
         out.push({ ...t, can: false, noImage: Boolean(err.noImage), reason: err.noImage ? `форма открыта, номер образа ОС неизвестен — order-form ${t.pricelist} ${t.datacenter}` : err.message });
       }
     }

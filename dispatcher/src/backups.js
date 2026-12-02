@@ -1,7 +1,8 @@
 import { mkdirSync, readdirSync, rmSync, writeFileSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { gunzipSync } from 'node:zlib';
 import { run as defaultRun } from './run.js';
+import { parseHostKey, sshHostOptions } from './hostTrust.js';
+import { verifyBackupPayload } from './backupTrust.js';
 
 // Свежий бэкап с сервера VPN раз в час (docs/PLAN.md, раздел 15, этап 2). Нужен для переезда:
 // с заблокированного сервера из РФ бэкап уже не забрать, поэтому он должен лежать здесь заранее.
@@ -12,14 +13,22 @@ import { run as defaultRun } from './run.js';
 // ключом, внутри должны быть env, amnezia.json и portal.sqlite. Расшифрованное на диск не пишется.
 
 const MAGIC = 'age-encryption.org/v1\n';
-const NEEDED = ['env', 'amnezia.json', 'portal.sqlite'];
 // после неудачи следующая попытка — не раньше чем через 10 минут
 const RETRY = 10 * 60 * 1000;
+const NO_CONNECTION = /^ssh: connect to host \S+ port \d+: (Connection refused|(?:Connection|Operation) timed out|No route to host|Network is unreachable)\r?$/m;
+const NO_TUNNEL = /^channel \d+: open failed: connect failed: (Connection refused|(?:Connection|Operation) timed out|No route to host|Network is unreachable)\r?$/m;
 
 const pad = (n) => String(n).padStart(2, '0');
 function stamp(ms) {
   const d = new Date(ms);
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}`;
+}
+
+function backupCreatedAt(file) {
+  const match = /^family-vpn-(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})\.tar\.gz\.age$/.exec(file);
+  if (!match) return null;
+  const time = Date.parse(`${match[1]}T${match[2]}:${match[3]}:00Z`);
+  return Number.isFinite(time) && stamp(time) === `${match[1]}-${match[2]}${match[3]}` ? time : null;
 }
 
 // Файлы архива tar (ustar): заголовки по 512 байт, имя — 0..100, размер (восьмеричный) — 124..136,
@@ -49,7 +58,7 @@ function sshReason(res, host) {
   }
   if (/Permission denied/i.test(text)) return 'сервер не принял ключ диспетчера — на сервере нужен DISPATCHER_SSH_KEY и install-dispatcher-key.sh (dispatcher/README.md)';
   if (/Could not resolve hostname/i.test(text)) return `имя ${host} не находится`;
-  if (/Connection timed out|Connection refused|No route to host|Network is unreachable|Connection reset|closed by remote host/i.test(text)) return 'нет связи с сервером по SSH';
+  if (/(?:Connection|Operation) timed out|Connection refused|No route to host|Network is unreachable|Connection reset|closed by remote host/i.test(text)) return 'нет связи с сервером по SSH';
   const line = text.trim().split('\n').filter(Boolean).at(-1);
   return line ? `ssh: ${line.slice(0, 200)}` : `ssh завершился с кодом ${res.code}`;
 }
@@ -58,28 +67,31 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
   const dir = join(config.dataDir, 'backups');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const knownHosts = join(config.dataDir, 'known_hosts');
+  const hostKeyName = config.ssh.port === 22 ? config.portalHost : `[${config.portalHost}]:${config.ssh.port}`;
   let running = null;
+  let runningRoute = null;
 
   // proxy — ProxyCommand: до сервера через другой (при переезде — через новый сервер: из РФ
   // старый уже может быть заблокирован, а из-за рубежа он доступен)
-  const sshArgs = (command = null, { proxy = null } = {}) => [
+  const sshArgs = (command = null, { proxy = null, targetIp = null, knownHostFile = null } = {}) => [
     '-F', '/dev/null',
     '-i', keys.sshFile,
     '-p', String(config.ssh.port),
     '-o', 'BatchMode=yes',
     '-o', 'IdentitiesOnly=yes',
-    '-o', `UserKnownHostsFile=${knownHosts}`,
-    // первый вход запоминает ключ сервера; если он потом сменится — ssh откажет (trust-host)
-    '-o', 'StrictHostKeyChecking=accept-new',
+    ...(knownHostFile ? sshHostOptions(knownHostFile) : [
+      '-o', `UserKnownHostsFile=${knownHosts}`, '-o', 'StrictHostKeyChecking=accept-new'
+    ]),
     '-o', 'ConnectTimeout=20',
     '-o', 'ServerAliveInterval=15',
     ...(proxy ? ['-o', `ProxyCommand=${proxy}`] : []),
-    `${config.ssh.user}@${config.portalHost}`,
+    ...(targetIp ? ['-o', `HostKeyAlias=${knownHostFile ? targetIp : hostKeyName}`] : []),
+    `${config.ssh.user}@${targetIp ?? config.portalHost}`,
     // на сервере ключ диспетчера всё равно выполнит только dispatcher-command.sh; команда — просьба ему
     ...(command ? [command] : [])
   ];
 
-  async function verify(data) {
+  async function verify(data, { kind = 'portal', requireSigned = Boolean(config.backupTrust?.publicKey) } = {}) {
     if (data.length < MAGIC.length || data.subarray(0, MAGIC.length).toString('latin1') !== MAGIC) {
       throw new Error('сервер прислал не бэкап age — на сервере не та команда в authorized_keys или портал не настроен (BACKUP_AGE_RECIPIENT)');
     }
@@ -88,15 +100,9 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
       if (res.missing) throw new Error('в образе диспетчера нет age — пересоберите: docker compose up -d --build');
       throw new Error('бэкап не расшифровывается ключом диспетчера — впишите на сервере DISPATCHER_AGE_RECIPIENT (команда keys) и пересоберите портал');
     }
-    let names;
-    try {
-      names = tarNames(gunzipSync(res.stdout));
-    } catch {
-      throw new Error('бэкап расшифрован, но архив повреждён');
-    }
-    const missing = NEEDED.filter((name) => !names.includes(name));
-    if (missing.length) throw new Error(`в бэкапе нет ${missing.join(', ')}`);
-    return names;
+    return verifyBackupPayload(res.stdout, {
+      kind, requireSigned, publicKey: config.backupTrust?.publicKey, portalHost: config.portalHost, at: now()
+    });
   }
 
   function prune() {
@@ -115,20 +121,24 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
   function latest() {
     const files = readdirSync(dir).filter((f) => /^family-vpn-.*\.tar\.gz\.age$/.test(f)).sort();
     const file = files.at(-1);
-    return file ? { file: join(dir, file), size: statSync(join(dir, file)).size } : null;
+    return file ? { file: join(dir, file), size: statSync(join(dir, file)).size, createdAt: backupCreatedAt(file) } : null;
   }
 
-  async function pull() {
+  async function pull({ targetIp = null, knownHostFile = null } = {}) {
+    const route = JSON.stringify([targetIp, knownHostFile]);
+    while (running && runningRoute !== route) await running;
+    runningRoute = route;
     running ??= (async () => {
       const time = now();
       try {
-        const res = await run('ssh', sshArgs(), { timeoutMs: 5 * 60000 });
+        const res = await run('ssh', sshArgs(null, { targetIp, knownHostFile }), { timeoutMs: 5 * 60000 });
         if (res.code !== 0) throw new Error(sshReason(res, config.portalHost));
-        await verify(res.stdout);
-        const name = `family-vpn-${stamp(time)}.tar.gz.age`;
+        const verified = await verify(res.stdout);
+        const name = `family-vpn-${stamp(verified.createdAt ?? time)}.tar.gz.age`;
         const file = join(dir, name);
-        writeFileSync(`${file}.tmp`, res.stdout, { mode: 0o600 });
-        renameSync(`${file}.tmp`, file);
+        const temporary = `${file}.${process.pid}.tmp`;
+        writeFileSync(temporary, res.stdout, { mode: 0o600 });
+        renameSync(temporary, file);
         prune();
         const previous = state.get('backup') ?? {};
         state.set('backup', { lastAt: time, size: res.stdout.length, file: name, failedAt: null, error: null, alerted: false });
@@ -143,7 +153,7 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
         const since = previous.lastAt ?? state.get('startedAt') ?? time;
         if (!previous.alerted && time - since >= config.backupAlertAfter && isServerUp()) {
           next.alerted = true;
-          await notify(`⚠️ Свежего бэкапа нет ${Math.round((time - since) / 3600000)} ч: ${err.message}. Без него автоматический переезд возьмёт старый.`);
+          await notify(`⚠️ Свежего бэкапа нет ${Math.round((time - since) / 3600000)} ч: ${err.message}. Автоматическое восстановление ограничено возрастом последнего снимка.`);
         }
         state.set('backup', next);
         log.error('Бэкап не получен:', err.message);
@@ -167,7 +177,14 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
   // Команда на сервере: backup, freeze, unfreeze, status (server/scripts/dispatcher-command.sh)
   async function remote(command, timeoutMs = 60000, options = {}) {
     const res = await run('ssh', sshArgs(command, options), { timeoutMs });
-    if (res.code !== 0) throw new Error(sshReason(res, config.portalHost));
+    if (res.code !== 0) {
+      const err = new Error(sshReason(res, config.portalHost));
+      // Разрыв уже открытого SSH-сеанса и ошибка удалённой команды оставляют итог заморозки неизвестным.
+      if (command === 'freeze' && res.code === 255 && !res.timedOut && !res.stdout?.length) {
+        err.beforeCommand = NO_CONNECTION.test(res.stderr) || Boolean(options.proxy && NO_TUNNEL.test(res.stderr));
+      }
+      throw err;
+    }
     return res.stdout;
   }
 
@@ -179,15 +196,20 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
     const backup = files['backup.tar.gz.age'];
     const caddy = files['caddy.tar.gz.age'];
     if (!backup || !caddy) throw new Error('сервер не отдал финальный бэкап и сертификаты — старый портал на сервере? обновите его');
-    await verify(backup);
+    const verified = await verify(backup);
     if (caddy.subarray(0, MAGIC.length).toString('latin1') !== MAGIC) throw new Error('сертификаты Caddy пришли незашифрованными или повреждёнными');
     const time = now();
+    if (verified.createdAt !== null) {
+      const checkedCaddy = await verify(caddy, { kind: 'caddy' });
+      if (!verified.bundle || checkedCaddy.bundle !== verified.bundle) throw new Error('сертификаты Caddy от другого комплекта бэкапа');
+      if (time - Math.min(verified.createdAt, checkedCaddy.createdAt) > 15 * 60000) throw new Error('финальный комплект бэкапа старше 15 минут');
+    }
     const rotation = join(config.dataDir, 'rotation', stamp(time));
     mkdirSync(rotation, { recursive: true, mode: 0o700 });
     for (const [name, data] of [['backup.tar.gz.age', backup], ['caddy.tar.gz.age', caddy]]) writeFileSync(join(rotation, name), data, { mode: 0o600 });
     pruneRotations();
     // финальный бэкап — и самый свежий обычный
-    const name = `family-vpn-${stamp(time)}.tar.gz.age`;
+    const name = `family-vpn-${stamp(verified.createdAt ?? time)}.tar.gz.age`;
     writeFileSync(join(dir, name), backup, { mode: 0o600 });
     prune();
     state.set('backup', { ...(state.get('backup') ?? {}), lastAt: time, size: backup.length, file: name, failedAt: null, error: null, alerted: false });
@@ -238,8 +260,15 @@ function createBackups({ config, keys, state, notify, isServerUp = () => true, r
   }
 
   // Забыть ключ сервера SSH — после переезда на новый сервер
-  async function trustHost() {
-    const res = await run('ssh-keygen', ['-R', config.ssh.port === 22 ? config.portalHost : `[${config.portalHost}]:${config.ssh.port}`, '-f', knownHosts]);
+  async function trustHost(publicKey = null) {
+    if (publicKey) {
+      const key = parseHostKey(publicKey).publicKey;
+      const tmp = `${knownHosts}.${process.pid}.tmp`;
+      writeFileSync(tmp, `${hostKeyName} ${key}\n`, { mode: 0o600 });
+      renameSync(tmp, knownHosts);
+      return true;
+    }
+    const res = await run('ssh-keygen', ['-R', hostKeyName, '-f', knownHosts]);
     return res.code === 0;
   }
 

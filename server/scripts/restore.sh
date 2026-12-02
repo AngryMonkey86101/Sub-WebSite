@@ -15,6 +15,9 @@
 #              Caddy (с прежними сертификатами, если передан --caddy). Без вопросов (как --yes).
 # --key-file ФАЙЛ — закрытый ключ age из файла вместо ввода с клавиатуры; файл удаляется сразу после
 #                   чтения. --caddy ФАЙЛ — сертификаты Caddy (caddy.tar.gz.age, тем же ключом).
+# --backup-public-key-file ФАЙЛ — доверенный открытый ключ Ed25519 (SPKI DER base64).
+# --backup-signing-key-file ФАЙЛ — отдельно переданный закрытый ключ для будущих бэкапов.
+# --allow-unsigned-backup — явное ручное восстановление старого архива без подписи.
 #
 # Что делает:
 #   1. ставит Docker, age, jq, git и ufw, если их нет;
@@ -51,6 +54,7 @@ fi
 STEP="подготовка"
 FAILED=""
 DIED=0
+DNS_PHASE=before-request
 step() { STEP=$*; printf '\n%s\n' "${BOLD}${CYAN}▶ $*${R}"; }
 ok()   { printf '  %s\n' "${GREEN}✓${R} $*"; }
 warn() { printf '  %s\n' "${YELLOW}⚠${R} $*"; }
@@ -62,6 +66,7 @@ on_exit() {
   local code=$?
   # расшифрованный бэкап и ключ не остаются на диске ни при успехе, ни при ошибке
   rm -rf "$WORK"
+  if [ "$code" -ne 0 ]; then printf 'DNS_PHASE %s\n' "$DNS_PHASE"; fi
   if [ "$code" -ne 0 ] && [ "$DIED" -eq 0 ]; then
     printf '%s\n' "${RED}✗ Остановка на шаге «$STEP»: не выполнилась команда «${FAILED:-?}» (код $code).${R}" >&2
     printf '%s\n' "  Причина — в сообщениях выше. Скрипт можно запустить снова с тем же файлом бэкапа." >&2
@@ -111,6 +116,9 @@ PREPARE=0
 FINISH=0
 KEY_FILE=""
 CADDY=""
+BACKUP_PUBLIC_KEY_FILE=""
+SIGNING_KEY_FILE=""
+ALLOW_UNSIGNED=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --drill) DRILL=1; shift ;;
@@ -119,6 +127,9 @@ while [ $# -gt 0 ]; do
     --finish) FINISH=1; YES=1; shift ;;
     --key-file) KEY_FILE=${2:-}; shift 2 || die "--key-file: укажите файл" ;;
     --caddy) CADDY=${2:-}; shift 2 || die "--caddy: укажите файл" ;;
+    --backup-public-key-file) BACKUP_PUBLIC_KEY_FILE=${2:-}; shift 2 || die "--backup-public-key-file: укажите файл" ;;
+    --backup-signing-key-file) SIGNING_KEY_FILE=${2:-}; shift 2 || die "--backup-signing-key-file: укажите файл" ;;
+    --allow-unsigned-backup) ALLOW_UNSIGNED=1; shift ;;
     *) break ;;
   esac
 done
@@ -130,6 +141,8 @@ BACKUP=${1:-}
 BACKUP=$(realpath "$BACKUP")
 [ -z "$KEY_FILE" ] || [ -f "$KEY_FILE" ] || die "Нет файла ключа: $KEY_FILE"
 [ -z "$CADDY" ] || [ -f "$CADDY" ] || die "Нет файла сертификатов Caddy: $CADDY"
+[ -z "$BACKUP_PUBLIC_KEY_FILE" ] || [ -f "$BACKUP_PUBLIC_KEY_FILE" ] || die "Нет файла доверенного ключа подписи"
+[ -z "$SIGNING_KEY_FILE" ] || [ -f "$SIGNING_KEY_FILE" ] || die "Нет файла закрытого ключа подписи"
 # сервер уже подготовлен (--prepare): программы стоят, AmneziaWG поднят
 PREPARED=$APP/.prepared
 [ -f "$REPO_DIR/server/docker-compose.yml" ] || die "Скрипт запускается из клона репозитория: server/scripts/restore.sh"
@@ -141,7 +154,7 @@ if [ "$FINISH" -eq 1 ] && [ -f "$PREPARED" ]; then
   ok "Сервер подготовлен заранее ($(cat "$PREPARED")) — программы уже стоят"
 else
 apt-get update -qq
-apt-get install -y -qq ca-certificates curl git age jq ufw >/dev/null
+apt-get install -y -qq ca-certificates curl git age jq ufw openssl python3 >/dev/null
 if ! command -v docker >/dev/null; then
   # официальный установщик Docker: docker-ce и docker compose
   curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
@@ -193,8 +206,13 @@ if [ -n "$CADDY" ] && ! age -d -i "$WORK/key" -o "$WORK/caddy.tar.gz" "$CADDY" 2
   die "Сертификаты Caddy не расшифровались ($(head -n 1 "$WORK/age.err"))"
 fi
 rm -f "$WORK/key" "$WORK/age.err"
-tar -xzf "$WORK/backup.tar.gz" -C "$WORK"
-rm -f "$WORK/backup.tar.gz"
+VERIFY=(--backup "$WORK/backup.tar.gz" --out "$WORK")
+[ -z "$CADDY" ] || VERIFY+=(--caddy "$WORK/caddy.tar.gz")
+[ -z "$BACKUP_PUBLIC_KEY_FILE" ] || VERIFY+=(--public-key "$BACKUP_PUBLIC_KEY_FILE")
+[ -z "$SIGNING_KEY_FILE" ] || VERIFY+=(--signing-key "$SIGNING_KEY_FILE")
+[ "$ALLOW_UNSIGNED" -eq 0 ] || VERIFY+=(--allow-unsigned)
+python3 "$REPO_DIR/server/scripts/verify-backup.py" "${VERIFY[@]}" || die "Архив не прошёл проверку"
+rm -f "$WORK/backup.tar.gz" "$WORK/caddy.tar.gz"
 for file in env amnezia.json portal.sqlite; do
   [ -s "$WORK/$file" ] || die "В бэкапе нет файла $file"
 done
@@ -213,7 +231,15 @@ AWG_SUBNET=${AWG_ADDRESS%/*}
 AWG_CIDR=${AWG_ADDRESS#*/}
 SERVER_KEY=$(jq -r '.amneziaWg3.serverPublicKey' "$WORK/amnezia.json")
 # клиенты — ключи в разделах [Peer] awg0.conf; в таблице клиентов бывают записи удалённых устройств
-CLIENTS=$(jq '[.amneziaWg3.wgConfig | splits("\n") | select(test("^\\s*PublicKey\\s*=")) | sub("^\\s*PublicKey\\s*=\\s*"; "") | sub("\\s+$"; "")] | unique | length' "$WORK/amnezia.json")
+EXPECTED_PEERS=$(sed -n 's/^[[:space:]]*PublicKey[[:space:]]*=[[:space:]]*\([^[:space:]]\+\).*/\1/p' <<< "$WG_CONF" | LC_ALL=C sort -u)
+CLIENTS=$(grep -c . <<< "$EXPECTED_PEERS" || true)
+check_live_peers() {
+  local peers count
+  peers=$(docker exec "$AWG" awg show awg0 peers | LC_ALL=C sort -u) || die "Не удалось получить список ключей AmneziaWG"
+  count=$(grep -c . <<< "$peers" || true)
+  [ "$count" -eq "$CLIENTS" ] || die "В AmneziaWG ключей клиентов $count, а в бэкапе $CLIENTS — смотрите docker logs $AWG"
+  [ "$peers" = "$EXPECTED_PEERS" ] || die "Набор ключей в AmneziaWG не совпадает с бэкапом"
+}
 OTHER=$(jq -r '[.protocols[] | select(. != "amneziawg3")] | join(", ")' "$WORK/amnezia.json")
 ok "Бэкап от $(jq -r '.generatedAt' "$WORK/amnezia.json")"
 ok "Портал: $PORTAL_HOST, VPN: $VPN_HOST"
@@ -262,6 +288,9 @@ sed -e "s|^DOCKER_GID=.*|DOCKER_GID=$(stat -c '%g' "$DOCKER_SOCK")|" \
     -e "s|^DOCKER_API_VERSION=.*|DOCKER_API_VERSION=$(docker version --format '{{.Server.APIVersion}}')|" \
     "$WORK/env" > "$APP/.env"
 chmod 600 "$APP/.env"
+if [ "$DRILL" -eq 0 ] && [ -f "$WORK/signing-key" ]; then
+  printf '\nBACKUP_SIGNING_KEY=%s\n' "$(cat "$WORK/signing-key")" >> "$APP/.env"
+fi
 if [ "$DRILL" -eq 1 ]; then
   # учения: без бота, сторожа и ЮKassa — иначе этот сервер спорил бы с рабочим за бота и имена
   # DuckDNS и сам выдавал бы доступ по оплатам
@@ -286,6 +315,7 @@ if [ "$PREPARE" -eq 1 ]; then
     sleep 2
   done
   [ "$ACTUAL_KEY" = "$SERVER_KEY" ] || die "У AmneziaWG не прежний ключ сервера (${ACTUAL_KEY:-нет ответа})"
+  check_live_peers
   date -u '+%Y-%m-%d %H:%M UTC' > "$PREPARED"
   printf '\n%s\n' "${BOLD}${GREEN}Сервер подготовлен.${R} AmneziaWG — с прежним ключом сервера, образ портала собран."
   printf '%s\n' "Портал, бот и Caddy не запущены, имена DuckDNS не тронуты. Дальше — --finish с финальным бэкапом."
@@ -313,10 +343,8 @@ done
 [ "$ACTUAL_KEY" = "$SERVER_KEY" ] \
   || die "У AmneziaWG не прежний ключ сервера (${ACTUAL_KEY:-нет ответа}) — ключи семьи с ним не подключатся. Смотрите docker logs $AWG"
 # все ключи из бэкапа, и действующие, и на паузе: awg show peers видит каждый, даже без адреса
-PEERS=$(docker exec "$AWG" awg show awg0 peers | grep -c . || true)
-[ "$PEERS" -ge "$CLIENTS" ] \
-  || die "В AmneziaWG ключей клиентов $PEERS, а в бэкапе $CLIENTS — смотрите docker logs $AWG"
-ok "Ключ сервера прежний, клиентов в AmneziaWG: $PEERS из $CLIENTS"
+check_live_peers
+ok "Ключ сервера прежний, клиентов в AmneziaWG: $CLIENTS из $CLIENTS"
 # портал — с прежними ключами; Caddy — только после переноса имён: иначе Let's Encrypt откажет и
 # временно заблокирует выпуск
 compose up -d portal
@@ -341,11 +369,14 @@ else
   read -r ANSWER || ANSWER=""
 fi
 if [[ "$ANSWER" =~ ^[yYдД] ]]; then
-  cli duckdns --takeover
   printf 'DNS_NAMES %s %s\n' "$PORTAL_HOST" "$VPN_HOST"
-  if [ -f "$WORK/caddy.tar.gz" ]; then
+  DNS_PHASE=requested
+  cli duckdns --takeover
+  DNS_PHASE=accepted
+  printf 'DNS_PHASE %s\n' "$DNS_PHASE"
+  if [ -d "$WORK/caddy-files" ]; then
     # прежние сертификаты: Let's Encrypt выпускает не больше 5 одинаковых в неделю
-    compose run --rm --no-deps -T -u root --entrypoint sh -v "$WORK:/restore:ro" caddy -c 'tar -xzf /restore/caddy.tar.gz -C /data'
+    compose run --rm --no-deps -T -u root --entrypoint sh -v "$WORK/caddy-files:/restore:ro" caddy -c 'cp -a /restore/. /data/'
     ok "Сертификаты Caddy — со старого сервера"
   fi
   compose up -d caddy

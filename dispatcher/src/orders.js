@@ -36,8 +36,8 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
   }
 
   // заказ диспетчера; provider — у какого хостера (zomro, aeza): удалять — там же
-  function track(name, { until, purpose = 'test', provider = 'zomro', id = null }) {
-    write({ name, purpose, provider, ...(id ? { id: String(id) } : {}), orderedAt: now(), until });
+  function track(name, { until, purpose = 'test', provider = 'zomro', id = null, confirmedAt = null }) {
+    write({ name, purpose, provider, ...(id ? { id: String(id) } : {}), ...(confirmedAt === null ? {} : { confirmedAt }), orderedAt: now(), until });
   }
 
   // в очередь на удаление — выбранный вами сервер (номер у хостера)
@@ -77,7 +77,7 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
   // заказ диспетчера не нашёлся — ждать ещё сутки (мог застрять у хостера), потом забыть;
   // из очереди сервер исчез — значит, удалён (вами или хостером).
   // clouds — хостеры по имени ({ zomro, aeza }); cloud — один (прежний вызов, Zomro)
-  async function sweep({ cloud = null, clouds = null, notify, log = console, protects = () => false }) {
+  async function sweep({ cloud = null, clouds = null, notify, log = console, protects = () => false, retirementReady = () => false }) {
     const due = list().filter((entry) => entry.until <= now());
     if (!due.length) return { removed: [], forgotten: [], waiting: [] };
     const byName = clouds ?? { zomro: cloud };
@@ -100,6 +100,18 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
       const label = manual ? `${entry.name || entry.id} (id ${entry.id})` : entry.name;
       const server = lists[provider].find((s) => (entry.id ? s.id === entry.id : s.name === entry.name));
       if (server && protects(provider, server)) continue;
+      if (server && entry.purpose === 'old' && !Number.isFinite(entry.confirmedAt)) {
+        waiting.push(label);
+        if (!entry.alerted) {
+          write({ ...entry, alerted: now() });
+          await notify(`⚠️ Прежний VPS ${label} сохранён: в очереди нет подтверждения перехода. Проверьте новый VPS перед ручным удалением.`);
+        }
+        continue;
+      }
+      if (server && entry.purpose === 'old' && !retirementReady()) {
+        waiting.push(label);
+        continue;
+      }
       const status = server?.status ?? null;
       if (server && (server.ours || (manual && entry.foreign)) && !/delet/i.test(status ?? '')) {
         try {

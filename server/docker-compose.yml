@@ -6,6 +6,7 @@ services:
   portal:
     build: .
     restart: unless-stopped
+    stop_grace_period: 45s
     depends_on:
       - amnezia-api
     environment:
@@ -22,6 +23,7 @@ services:
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       DUCKDNS_TOKEN: ${DUCKDNS_TOKEN:-}
       BACKUP_AGE_RECIPIENT: ${BACKUP_AGE_RECIPIENT:-}
+      BACKUP_SIGNING_KEY: ${BACKUP_SIGNING_KEY:-}
       DISPATCHER_AGE_RECIPIENT: ${DISPATCHER_AGE_RECIPIENT:-}
       # только чтобы попасть в бэкап: на новом сервере restore.sh даст диспетчеру доступ к бэкапу
       DISPATCHER_SSH_KEY: ${DISPATCHER_SSH_KEY:-}
