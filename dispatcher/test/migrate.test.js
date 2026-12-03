@@ -626,6 +626,28 @@ test('переезд: сразу после сборки сервер перез
   assert.ok(w.log.out.some((l) => /SSH 203\.0\.113\.9 не принял соединение \(ssh: connect to host 203\.0\.113\.9 port 22: Connection refused\)/.test(l)));
 });
 
+test('переезд: полный вывод проверки SSH сохранён до удаления VPS', async () => {
+  const detail = 'Connection timed out during banner exchange';
+  const summary = `Connection to ${NEW_IP} port 22 timed out`;
+  const failure = { code: 255, stdout: Buffer.alloc(0), stderr: `${detail}\n${summary}\n` };
+  const w = await world('ssh-readiness-timeout', {
+    fakeAge: true,
+    ssh: (script) => (/cloud-init status --wait/.test(script) ? failure : undefined)
+  });
+  const file = join(w.dataDir, 'migration', 'last-failure.log');
+  const removeWhenReady = w.cloud.removeWhenReady;
+  let savedAtRemoval;
+  w.cloud.removeWhenReady = async (id) => {
+    savedAtRemoval = readFileSync(file, 'utf8');
+    return removeWhenReady(id);
+  };
+
+  await assert.rejects(w.migration.migrate(), /SSH так и не заработал/);
+  assert.deepEqual(w.log.removed, ['7300001']);
+  assert.ok(savedAtRemoval.includes(`проверка готовности SSH на ${NEW_IP}: код 255`));
+  assert.ok(savedAtRemoval.includes(`${detail}\n${summary}\n`));
+});
+
 test('переезд: SSH нового сервера так и не вернулся — по истечении ZOMRO_SSH_MIN откат, новый удалён', { skip: !HAS_TOOLS && 'нет age' }, async () => {
   const w = await world('ssh-gone', { ssh: (script) => (/restore\.sh --prepare/.test(script) ? REFUSED : undefined) });
   const t0 = w.now();

@@ -49,6 +49,7 @@ const NAMES = { zomro: 'Zomro', aeza: 'Aeza' };
 
 function createMigration({ config, keys, state, plannedState, handover = createState(config.dataDir, 'handover.json'), clouds = {}, backups, monitor, orders, notify, run, lookup, now = () => Date.now(), wait = sleep, tcp = tcpOpen, out = console.log, cancel = null, hostTrust = createHostTrust(config.dataDir, { now }) }) {
   const dir = join(config.dataDir, 'migration');
+  const failureLog = join(dir, 'last-failure.log');
   const lockFile = join(config.dataDir, 'migration.lock');
   const started = now();
   let lease = null;
@@ -160,6 +161,17 @@ function createMigration({ config, keys, state, plannedState, handover = createS
     }
   }
 
+  // Сохраняем вывод на диспетчере до того, как новый VPS будет удалён при откате.
+  function recordSshFailure(server, what, res) {
+    const lines = `${res.stdout}\n${res.stderr}`.split('\n').map((line) => line.trimEnd()).filter(Boolean);
+    try {
+      writeFileSync(failureLog, `${new Date(now()).toISOString()} ${what} на ${server.ip}: код ${res.code}${res.timedOut ? ' (не уложилось во время)' : ''}\n${lines.join('\n')}\n`, { mode: 0o600 });
+    } catch {
+      // Даже при ошибке записи причина останется в сообщении о сбое.
+    }
+    return lines;
+  }
+
   // Порт 22 открылся — это ещё не готовность: сервер может тут же перезагрузиться или перезапустить
   // sshd. Готов — когда пускает root по паролю и cloud-init (если есть) закончил первую настройку.
   async function settle(server, deadline) {
@@ -167,7 +179,10 @@ function createMigration({ config, keys, state, plannedState, handover = createS
     for (;;) {
       const res = await rootSsh(server, check, { timeoutMs: 16 * MIN });
       if (res.code === 0) return;
-      if (now() >= deadline) throw new MigrationError(`на новом сервере ${server.ip} SSH так и не заработал (${res.timedOut ? 'не уложилось во время' : why(res)})`);
+      if (now() >= deadline) {
+        recordSshFailure(server, 'проверка готовности SSH', res);
+        throw new MigrationError(`на новом сервере ${server.ip} SSH так и не заработал (${res.timedOut ? 'не уложилось во время' : why(res)})`);
+      }
       say(`  SSH ${server.ip} ещё не готов (${res.timedOut ? 'не уложилось во время' : why(res)}) — жду`);
       touch();
       await waitPort(server, deadline);
@@ -177,18 +192,11 @@ function createMigration({ config, keys, state, plannedState, handover = createS
   async function root(server, script, what, options) {
     const res = await rootSshRetry(server, script, options);
     if (res.code !== 0) {
-      const lines = `${res.stdout}\n${res.stderr}`.split('\n').map((l) => l.trimEnd()).filter(Boolean);
-      // Весь вывод — в файл на диспетчере: новый сервер при откате удаляется, а с ним и причина.
+      const lines = recordSshFailure(server, what, res);
       // В сообщение — последние строки без отступа в 4 пробела: так restore.sh печатает состояние
       // контейнеров и их журналы, а сама ошибка docker и «✗ Остановка…» — без отступа.
-      const file = join(dir, 'last-failure.log');
-      try {
-        writeFileSync(file, `${new Date(now()).toISOString()} ${what} на ${server.ip}: код ${res.code}${res.timedOut ? ' (не уложилось во время)' : ''}\n${lines.join('\n')}\n`, { mode: 0o600 });
-      } catch {
-        // не записалось — останется хотя бы сообщение
-      }
       const tail = lines.filter((l) => !/^ {4}/.test(l)).slice(-6).join('\n');
-      const more = lines.some((l) => /^ {4}/.test(l)) ? `\nСостояние контейнеров и журналы — в ${file} на диспетчере` : '';
+      const more = lines.some((l) => /^ {4}/.test(l)) ? `\nСостояние контейнеров и журналы — в ${failureLog} на диспетчере` : '';
       const err = new MigrationError(`${what}: ${res.timedOut ? 'не уложилось во время' : `код ${res.code}`}${tail ? `\n${tail}` : ''}${more}`);
       const stdout = String(res.stdout ?? '');
       err.exitCode = res.timedOut ? null : res.code;
