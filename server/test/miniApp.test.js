@@ -75,9 +75,10 @@ test('мини-приложение: подпись данных запуска 
 
 test('мини-приложение: вход по подписи Telegram, кабинет во фрейме только у входа из Telegram', async () => {
   const db = openDatabase(':memory:');
-  const portal = createPortal({ db, config, amnezia, notify: () => {}, now: () => NOW });
+  let at = NOW;
+  const portal = createPortal({ db, config, amnezia, notify: () => {}, now: () => at });
   const telegram = { info: () => ({ configured: true, username: 'family_vpn_bot' }), chatId: () => '42' };
-  const server = createServer(createApp({ portal, config, telegram, now: () => NOW }));
+  const server = createServer(createApp({ portal, config, telegram, now: () => at }));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const get = (path, cookie = '') => fetch(base + path, { headers: { Cookie: cookie }, redirect: 'manual' });
@@ -154,6 +155,12 @@ test('мини-приложение: вход по подписи Telegram, ка
     assert.match(strangerHtml, /href="https:\/\/t\.me\/family_vpn_bot"/);
     assert.equal(stranger.headers.get('set-cookie'), null);
     assert.match(await (await login(initData({ userId: 42 }))).text(), /Админка и ваши устройства открываются по вашей личной ссылке/);
+
+    at += 24 * HOUR;
+    assert.match(await (await get('/', again)).text(), /Доступ только по приглашению/);
+    assert.match(await (await get('/', browserCookie)).text(), /Мои устройства/);
+    const renewed = cookieOf(await login(initData({ authDate: at })));
+    assert.match(await (await get('/', renewed)).text(), /Мои устройства/);
   } finally {
     server.close();
   }

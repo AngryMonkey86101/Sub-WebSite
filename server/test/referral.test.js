@@ -206,7 +206,7 @@ test('рефералы: друг вернул деньги, пока скидк�
   await join(F, await refCode(A));
   const friendOrder = await buy(F);
   const preview = shop.refundPreview(friendOrder.id);
-  assert.deepEqual(preview.referral, { code: shop.memberOf(A).code, percent: 30, used: false, cutDays: 0, pendingOrder: null });
+  assert.deepEqual(preview.referral, { code: shop.memberOf(A).code, percent: 30, used: false, cutDays: 0, termReview: false, pendingOrder: null });
   assert.equal(shop.refundPreview(friendOrder.id, '100').referral, null, 'частичный возврат скидку не трогает');
   await shop.refundOrder(friendOrder.id);
   assert.equal(reward().revoked_reason, 'refund');
@@ -321,10 +321,10 @@ test('рефералы: текст из админки экранируется,
 });
 
 test('рефералы: скидка действует и на продление ключа', async () => {
-  const { db, shop, portal, tap, buy, refCode, join } = setup({ referral: { referral_hold: '0' } });
+  const { db, shop, portal, tap, buy, refCode, join, now, advance } = setup({ referral: { referral_hold: '0' } });
   await buy(A);
   await join(F, await refCode(A));
-  await buy(F);
+  const friend = await buy(F);
   const [slot] = portal.slotsOf(shop.memberOf(A).id);
   const confirm = await tap(A, `ren:${slot.id}:1m`);
   assert.match(confirm.text, /Скидка 30% за приглашённого друга/);
@@ -334,7 +334,13 @@ test('рефералы: скидка действует и на продлени
   const order = shop.pendingOrder(A);
   assert.equal(order.amount, 210);
   assert.equal(order.renew, String(slot.id));
-  await shop.grantOrder(order.id);
-  assert.ok(portal.slotsOf(shop.memberOf(A).id)[0].until > slot.until, 'срок ключа продлён');
+  const discounted = await shop.grantOrder(order.id);
+  assert.ok(discounted.until > slot.until);
+  const paid = await shop.createOrder(A, '1m', 1, { renew: slot.id });
+  const later = await shop.grantOrder(paid.order.id);
+  advance(discounted.until - now() + DAY);
+  const refund = await shop.refundOrder(friend.id);
+  assert.equal(refund.referral.days, 0);
+  assert.equal(portal.slotsOf(shop.memberOf(A).id)[0].until, later.until);
   db.close();
 });

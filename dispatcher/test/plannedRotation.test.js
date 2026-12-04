@@ -77,6 +77,39 @@ test('планировщик: учитывает существующий пер
   assert.deepEqual(w.calls, []);
 });
 
+test('планировщик: после перезапуска ждёт повтора подготовки того же окна', async (t) => {
+  const w = setup(t);
+  w.setTime(w.orderAt);
+  await w.scheduler.tick(UP);
+  await setImmediate();
+  const retryAt = w.orderAt + 5 * 60000;
+  w.storage.set('job', { ...w.storage.get('job'), phase: 'retry', retries: 1, retryAt });
+  const restarted = w.newScheduler();
+  assert.equal(restarted.timetable().orderAt, retryAt);
+  w.setTime(retryAt - 1);
+  await restarted.tick(UP);
+  w.setTime(retryAt);
+  await restarted.tick(DOWN);
+  assert.equal(w.calls.length, 1);
+  await restarted.tick(UP);
+  assert.deepEqual(w.calls, [{ stage: 'prepare', at: w.next }, { stage: 'prepare', at: w.next }]);
+  assert.equal(w.storage.get('job').retries, 1);
+});
+
+test('планировщик: просроченный повтор не заказывает VPS', async (t) => {
+  const w = setup(t);
+  w.setTime(w.orderAt);
+  await w.scheduler.tick(UP);
+  await setImmediate();
+  w.storage.set('job', { ...w.storage.get('job'), phase: 'retry', retries: 1, retryAt: w.orderAt + 5 * 60000, error: 'сбой DNS' });
+  w.setTime(w.next);
+  const restarted = w.newScheduler();
+  await restarted.tick(UP);
+  assert.equal(w.calls.length, 1);
+  assert.equal(w.storage.get('job').phase, 'failed');
+  assert.ok(restarted.timetable().next > w.next);
+});
+
 test('планировщик: незавершённый переезд защищает VPS от уборки, спорное переключение не повторяется', async (t) => {
   const w = setup(t);
   w.setTime(w.orderAt);

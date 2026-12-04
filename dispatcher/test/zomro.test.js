@@ -126,6 +126,28 @@ test('Zomro: ошибки — понятным текстом и без паро
   }
 });
 
+test('Zomro: временный DNS-сбой повторяет чтение, но не отправку заказа', async () => {
+  const dnsError = () => new TypeError('fetch failed', { cause: { code: 'EAI_AGAIN' } });
+  const delays = [];
+  let calls = 0;
+  const client = createZomro({
+    settings: { user: USER, password: PASSWORD },
+    fetch: async () => {
+      calls += 1;
+      if (calls !== 3) throw dnsError();
+      return new Response(JSON.stringify({ doc: { elem: { balance: '12.34 EUR' } } }));
+    },
+    wait: async (ms) => delays.push(ms)
+  });
+  assert.deepEqual(await client.list('subaccount'), [{ balance: '12.34 EUR' }]);
+  assert.deepEqual(delays, [1000, 3000]);
+  await assert.rejects(client.call('instances.order.param', { sok: 'ok' }), { code: 'EAI_AGAIN' });
+  assert.equal(calls, 4);
+  assert.deepEqual(delays, [1000, 3000]);
+  await assert.rejects(client.list('subaccount'), { code: 'EAI_AGAIN', message: /временный сбой разрешения DNS/ });
+  assert.equal(calls, 7);
+});
+
 test('шаг 0: скрипт проверки — только чтение, в выводе нет пароля и личных данных', async () => {
   const requests = [];
   const server = createServer(async (req, res) => {
