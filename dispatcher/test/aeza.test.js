@@ -12,6 +12,7 @@ import { loadConfig, ConfigError } from '../src/config.js';
 // услуги, тарифы, образы ОС, заказ, смена пароля, удаление, баланс. Плюс очередь на удаление.
 
 const KEY = 'aeza-test-key';
+const hostTrust = { verified: () => ({ file: 'verified-host', publicKey: 'fixture' }) };
 let dir;
 before(() => {
   dir = mkdtempSync(join(tmpdir(), 'dispatcher-aeza-'));
@@ -253,8 +254,9 @@ test('переезд: Zomro не собрала сервер — заказ уд
   writeFileSync(join(dataDir, 'latest.age'), 'x');
   // дальше подготовки не идём: проверяется только выбор хостера
   const migration = createMigration({
+    hostTrust,
     config, keys: { sshPublic: 'ssh-ed25519 AAAA family-vpn-dispatcher', sshFile: '/k', ageFile: '/a' }, state, clouds: { zomro, aeza }, orders,
-    backups: { latest: () => ({ file: join(dataDir, 'latest.age') }) },
+    backups: { latest: () => ({ file: join(dataDir, 'latest.age') }), verify: async () => ({ createdAt: now() }) },
     monitor: { probeServer: async () => ({ ok: true, ip: '77.1.2.3' }) },
     notify: async (t) => notes.push(t),
     // проверка готовности SSH проходит, первая настоящая команда — стоп
@@ -291,8 +293,9 @@ test('автоматический переезд — без хостеров «
   const run = (env, options) => {
     const config = loadConfig({ PORTAL_HOST: 'proxyizi.duckdns.org', DATA_DIR: dataDir, ZOMRO_USER: 'u', ZOMRO_PASSWORD: 'p', AEZA_API_KEY: KEY, AEZA_PRODUCT: '41', ...env });
     const m = createMigration({
+      hostTrust,
       config, keys: {}, state: createState(dataDir), clouds: { zomro: make('zomro'), aeza: make('aeza') }, orders: createOrders(dataDir),
-      backups: { latest: () => ({ file: join(dataDir, 'latest.age') }) }, monitor: { probeServer: async () => ({ ok: false, reason: 'заблокирован' }) },
+      backups: { latest: () => ({ file: join(dataDir, 'latest.age') }), verify: async () => ({ createdAt: Date.now() }) }, monitor: { probeServer: async () => ({ ok: false, reason: 'заблокирован' }) },
       notify: async () => {}, run: async () => ({ code: 1 }), lookup: async () => ({ address: '77.1.2.3' }), wait: async () => {}, tcp: async () => true, out: () => {}
     });
     return m.migrate(options);
@@ -372,8 +375,9 @@ async function cancelWorld(name, mode) {
   const aeza = createAeza({ settings: config.aeza, fetch: a.fetch, now, wait });
   writeFileSync(join(dataDir, 'latest.age'), 'x');
   const migration = createMigration({
+    hostTrust,
     config, keys: { sshPublic: 'ssh-ed25519 AAAA family-vpn-dispatcher', sshFile: '/k', ageFile: '/a' }, state: createState(dataDir), clouds: { zomro, aeza }, orders, cancel,
-    backups: { latest: () => ({ file: join(dataDir, 'latest.age') }) },
+    backups: { latest: () => ({ file: join(dataDir, 'latest.age') }), verify: async () => ({ createdAt: now() }) },
     monitor: { probeServer: async () => ({ ok: true, ip: '77.1.2.3' }) },
     notify: async (t) => notes.push(t),
     // проверка готовности SSH проходит, первая настоящая команда — стоп
@@ -417,7 +421,7 @@ test('отмена ожидания в пробном заказе: сервер
   };
   const aeza = createAeza({ settings, fetch: a.fetch, now, wait });
   const lines = [];
-  await assert.rejects(zomroTest({ cloud: aeza, run: async () => ({ code: 0 }), notify: async () => {}, orders, cancel, out: (l) => lines.push(l), now, wait, tcp: async () => true }), (e) => e instanceof CancelledError);
+  await assert.rejects(zomroTest({ cloud: aeza, hostTrust, run: async () => ({ code: 0 }), notify: async () => {}, orders, cancel, out: (l) => lines.push(l), now, wait, tcp: async () => true }), (e) => e instanceof CancelledError);
   assert.match(lines.join('\n'), /✗ ожидание сборки отменено[\s\S]*в очереди на удаление: служба удалит его после сборки/);
   assert.equal(orders.queue().length, 1);
   assert.deepEqual(a.log.deleted, [], 'собирающийся сервер не трогали');

@@ -13,6 +13,7 @@ import {
   adminPage,
   inviteCreatedPage,
   telegramLinkPage,
+  adminConfirmPage,
   rebootPage,
   shopPage,
   errorPage
@@ -24,7 +25,7 @@ import { verifyInitData } from './miniApp.js';
 // HTTP-слой портала. Без фреймворков, как сервер групп Компаса: страниц мало, а каждая
 // зависимость — это обновления и риски цепочки поставок на сервере с доступом к VPN.
 //
-// Вход — по личной ссылке /m/<токен>: она кладёт токен в cookie. Формы защищены от
+// Личная ссылка /m/<токен> создаёт отдельную сессию в cookie. Формы защищены от
 // подделки запросов проверкой Origin и SameSite=Lax.
 //
 // Мини-приложение Telegram (/tg, miniApp.js): вход по подписи Telegram вместо личной ссылки.
@@ -43,8 +44,7 @@ const STATIC = {
   '/static/icon-512.png': staticFile('image/png', 'icon-512.png')
 };
 
-// Манифест ярлыка на экране «Домой». start_url — личная ссылка: ярлык на iPhone открывается
-// отдельно от Safari и может не видеть его cookie, а личная ссылка входит заново в любом случае
+// Ярлык на iPhone может не видеть cookie Safari и открывает отдельную ссылку входа.
 function webManifest(startUrl) {
   return {
     id: '/',
@@ -167,15 +167,13 @@ function createApp({
   // для локального запуска по HTTP имя обычное
   const cookieName = config.cookieSecure ? '__Host-sid' : 'sid';
 
-  const sessionCookie = (token) =>
-    `${cookieName}=${token}; Path=/; Max-Age=${LIMITS.cookieMaxAge / 1000}; HttpOnly; SameSite=Lax${config.cookieSecure ? '; Secure' : ''}`;
+  const sessionCookie = ({ accessToken = '', maxAge = 0 }, via = 'browser') => {
+    const flags = config.cookieSecure && via === 'tg' ? 'Secure; SameSite=None; Partitioned' : `SameSite=Lax${config.cookieSecure ? '; Secure' : ''}`;
+    return `${cookieName}=${accessToken}; Path=/; Max-Age=${maxAge}; HttpOnly; ${flags}`;
+  };
   // Вход из мини-приложения. Во фрейме веб-версии Telegram cookie портала — «сторонняя»:
   // нужен SameSite=None, а Partitioned держит её только внутри Telegram. Подделку форм
   // по-прежнему отсекает проверка Origin (sameOrigin).
-  const miniAppCookie = (token) =>
-    config.cookieSecure
-      ? `${cookieName}=${token}; Path=/; Max-Age=${LIMITS.cookieMaxAge / 1000}; HttpOnly; Secure; SameSite=None; Partitioned`
-      : sessionCookie(token);
 
   const page = (status, body, headers = {}) => ({ status, body, headers });
   const miniApp = (status, body, headers = {}) => ({ status, body, headers, miniApp: true });
@@ -189,6 +187,10 @@ function createApp({
   function requireAdmin(member) {
     if (member?.role !== 'admin') throw new PortalError(404, 'Страница не найдена');
     return member;
+  }
+
+  function confirmation(member, { status = 200, sent = false, message = null } = {}) {
+    return page(status, adminConfirmPage({ member, sent, message, canSend: telegram.adminCodeAvailable?.() ?? false }));
   }
 
   function toId(value) {
@@ -211,15 +213,20 @@ function createApp({
   async function yookassaNotice(req, client) {
     limit(`yookassa:${client}`, 120, MINUTE);
     let id = null;
+    let refund = false;
     try {
       const body = JSON.parse(await readBody(req, 16 * 1024));
-      if (body?.type === 'notification' && typeof body.object?.id === 'string') id = body.object.id;
+      if (body?.type === 'notification' && typeof body.object?.id === 'string') {
+        id = body.object.id;
+        refund = body.event === 'refund.succeeded';
+      }
     } catch (err) {
       if (err instanceof PortalError) throw err;
       id = null;
     }
     if (id && shop) {
-      shop.paymentNotice(id).catch((err) => console.error('Уведомление ЮKassa не обработано:', err?.message));
+      const check = refund ? shop.refundNotice(id) : shop.paymentNotice(id);
+      check.catch((err) => console.error('Уведомление ЮKassa не обработано:', err?.message));
     }
     return { status: 200, json: { ok: true } };
   }
@@ -231,12 +238,12 @@ function createApp({
       return { status: 200, json: { ok: true } };
     }],
 
-    ['GET', /^\/manifest\.webmanifest$/, ({ req }) => {
-      const token = new URL(req.url, config.publicUrl).searchParams.get('t');
-      const valid = new RegExp(`^${TOKEN}$`).test(token ?? '') && portal.memberByToken(token);
+    ['GET', /^\/manifest\.webmanifest$/, ({ req, member }) => {
+      const legacy = new URL(req.url, config.publicUrl).searchParams.get('t');
+      const token = legacy ? (portal.shortcutLinkExists(legacy) ? legacy : null) : portal.shortcut(member);
       return {
         status: 200,
-        json: webManifest(valid ? `/m/${token}` : '/'),
+        json: webManifest(token ? `/m/${token}` : '/'),
         contentType: 'application/manifest+json; charset=utf-8'
       };
     }],
@@ -262,7 +269,7 @@ function createApp({
         const username = telegram.info().username;
         return miniApp(403, miniAppNoAccessPage({ botUrl: username ? `https://t.me/${username}` : null, isAdmin: chat === telegram.chatId() }));
       }
-      return { ...redirect('/', { 'Set-Cookie': miniAppCookie(login.accessToken) }), miniApp: true };
+      return { ...redirect('/', { 'Set-Cookie': sessionCookie(login, 'tg') }), miniApp: true };
     }],
 
     // Страница приглашения ничего не меняет: её открывают и предпросмотры мессенджеров.
@@ -276,30 +283,62 @@ function createApp({
 
     ['POST', new RegExp(`^/i/${TOKEN}$`), ({ params, client }) => {
       limit(`token:${client}`, 30, MINUTE);
-      const { member, accessToken } = portal.activateInvite(params[0]);
+      const login = portal.activateInvite(params[0]);
       return page(
         200,
-        personalLinkPage({ member: { ...member, token: accessToken }, personalUrl: `${config.publicUrl}/m/${accessToken}`, rotated: false }),
-        { 'Set-Cookie': sessionCookie(accessToken) }
+        personalLinkPage({ member: portal.memberByToken(login.accessToken), personalUrl: `${config.publicUrl}/m/${login.linkToken}`, expiresAt: login.linkExpiresAt, rotated: false }),
+        { 'Set-Cookie': sessionCookie(login) }
       );
     }],
 
     ['GET', new RegExp(`^/m/${TOKEN}$`), ({ params, client }) => {
       limit(`token:${client}`, 30, MINUTE);
-      if (!portal.memberByToken(params[0])) {
-        throw new PortalError(404, 'Ссылка больше не работает: возможно, выпущена новая. Попросите у админа новое приглашение.');
+      const login = portal.browserLogin(params[0]);
+      if (!login) {
+        throw new PortalError(404, 'Ссылка истекла или была заменена. Откройте кабинет из бота или попросите новое приглашение.');
       }
-      return redirect('/', { 'Set-Cookie': sessionCookie(params[0]) });
+      return redirect(login.needsConfirmation ? '/admin/confirm' : '/', { 'Set-Cookie': sessionCookie(login) });
     }],
 
-    ['POST', /^\/link$/, ({ member }) => {
+    ['POST', /^\/link$/, ({ member, sessionToken }) => {
       requireMember(member);
-      const accessToken = portal.rotateAccessToken(member.id);
+      const login = portal.rotatePersonalLink(sessionToken);
       return page(
         200,
-        personalLinkPage({ member: { ...member, token: accessToken }, personalUrl: `${config.publicUrl}/m/${accessToken}`, rotated: true }),
-        { 'Set-Cookie': sessionCookie(accessToken) }
+        personalLinkPage({ member: portal.memberByToken(login.accessToken), personalUrl: `${config.publicUrl}/m/${login.linkToken}`, expiresAt: login.linkExpiresAt, rotated: true }),
+        { 'Set-Cookie': sessionCookie(login, member.sessionVia) }
       );
+    }],
+
+    ['POST', /^\/logout$/, ({ member, sessionToken }) => {
+      portal.revokeSession(sessionToken);
+      return redirect('/', { 'Set-Cookie': sessionCookie({}, member?.sessionVia) });
+    }],
+
+    ['GET', /^\/admin\/confirm$/, ({ member }) => confirmation(requireAdmin(member))],
+
+    ['POST', /^\/admin\/confirm\/send$/, async ({ member, client, sessionToken }) => {
+      const admin = requireAdmin(member);
+      if (!telegram.adminCodeAvailable?.()) return confirmation(admin, { status: 409, message: 'Получите одноразовый код через CLI на сервере.' });
+      limit(`confirm-send-client:${client}`, 10, HOUR);
+      limit(`confirm-send-member:${admin.id}`, 5, HOUR);
+      const code = portal.issueAdminCode(sessionToken);
+      if (!code) throw new PortalError(401, 'Сессия истекла. Войдите заново.');
+      try {
+        await telegram.sendAdminCode(admin.code, code.value);
+      } catch {
+        code.cancel();
+        return confirmation(admin, { status: 502, message: 'Не удалось отправить код в Telegram. Можно получить код через CLI.' });
+      }
+      return confirmation(admin, { sent: true });
+    }],
+
+    ['POST', /^\/admin\/confirm$/, ({ member, form, client, sessionToken }) => {
+      const admin = requireAdmin(member);
+      limit(`confirm-client:${client}`, 30, HOUR);
+      const login = portal.confirmAdmin(sessionToken, form.get('code')?.trim());
+      if (!login) return confirmation(admin, { status: 403, message: 'Код неверен, истёк или уже использован. Запросите новый.' });
+      return redirect('/admin', { 'Set-Cookie': sessionCookie(login) });
     }],
 
     ['POST', /^\/devices$/, async ({ member, form }) => {
@@ -428,8 +467,9 @@ function createApp({
       if (!shop) throw new PortalError(404, 'Продажи не подключены');
       if (params[1] === 'refund') {
         limit(`refund:${admin.id}`, 20, HOUR);
-        await shop.refundOrder(toId(params[0]), form.get('amount') || null, { forgive: form.get('forgive') === '1' });
-        return redirect('/admin/shop?refunded=1#history');
+        const result = await shop.refundOrder(toId(params[0]), form.get('amount') || null, { forgive: form.get('forgive') === '1' });
+        if (result.pending) return redirect('/admin/shop?refund_pending=1#refunds');
+        return redirect(result.termReview || result.referral?.termReview ? '/admin/shop?refunded=1#access-review' : '/admin/shop?refunded=1#history');
       }
       if (params[1] === 'grant') await shop.grantOrder(toId(params[0]));
       else shop.cancelOrder(toId(params[0]));
@@ -561,10 +601,7 @@ function createApp({
       const client = clientKey(req);
       limit(`all:${client}`, 600, MINUTE);
       const sessionToken = parseCookies(req.headers.cookie)[cookieName];
-      const row = portal.memberByToken(sessionToken);
-      // токен входа нужен странице для ярлыка: манифест ведёт на личную ссылку. У входа из
-      // Telegram ярлыка нет: этот вход заменяется при каждом открытии мини-приложения
-      member = row ? { ...row, token: row.sessionVia === 'tg' ? null : sessionToken } : null;
+      member = portal.memberByToken(sessionToken);
       if (req.method === 'POST' && path === '/yookassa/notify') return send(await yookassaNotice(req, client));
       for (const [method, pattern, handler] of routes) {
         const match = pattern.exec(path);
@@ -573,8 +610,17 @@ function createApp({
         if (method === 'POST') {
           if (!sameOrigin(req)) throw new PortalError(403, 'Запрос отклонён: форма отправлена не со страницы портала');
           form = await readForm(req);
+          member = portal.memberByToken(sessionToken);
         }
-        return send(await handler({ req, params: match.slice(1), member, form, client }));
+        if (member?.role === 'admin' && !['/admin/confirm', '/admin/confirm/send'].includes(path)) {
+          const adminRoute = path === '/admin' || path.startsWith('/admin/');
+          const cabinetRoute = path === '/' || path === '/link' || path === '/devices' || path.startsWith('/devices/');
+          if (member.adminConfirmedAt === null && (adminRoute || cabinetRoute)) return send(redirect('/admin/confirm'));
+          if (method === 'POST' && (adminRoute || cabinetRoute) && !member.adminFresh) {
+            return send(confirmation(member, { status: 403, message: 'Подтвердите вход, затем повторите действие.' }));
+          }
+        }
+        return send(await handler({ req, params: match.slice(1), member, form, client, sessionToken }));
       }
       throw new PortalError(404, 'Страница не найдена');
     } catch (err) {

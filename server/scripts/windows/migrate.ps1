@@ -1,6 +1,6 @@
 ﻿# Переезд «Nomad VPN» на новый VPS — с компьютера на Windows (server/README.md, «Переезд с Windows»).
 #
-# Спросит только IP нового сервера, один раз пароль root (если вход по ключу ещё не настроен)
+# Спросит IP и открытый ключ нового сервера из консоли хостера, пароль root (если вход ещё не настроен)
 # и закрытый ключ age для бэкапа. Всё остальное делает сам:
 #   1. находит самый свежий бэкап family-vpn-*.tar.gz.age в «Загрузках» (туда его кладёт Telegram);
 #   2. настраивает вход на новый сервер по ключу (~\.ssh\family-vpn), чтобы пароль не спрашивался снова;
@@ -14,6 +14,9 @@
 
 param(
   [string]$Backup = '',
+  [string]$SshHostPublicKey = '',
+  [string]$BackupPublicKeyFile = '',
+  [switch]$AllowUnsignedBackup,
   [switch]$Drill
 )
 
@@ -22,6 +25,7 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
 $Repo = 'https://github.com/AngryMonkey86101/Sub-WebSite.git'
 $RemoteBackup = '/root/family-vpn-backup.tar.gz.age'
+$RemoteBackupPub = '/root/family-vpn-backup.pub'
 
 function Step([string]$Text) { Write-Host ''; Write-Host "▶ $Text" -ForegroundColor Cyan }
 function Ok([string]$Text) { Write-Host "  ✓ $Text" -ForegroundColor Green }
@@ -36,6 +40,10 @@ foreach ($tool in @('ssh', 'scp', 'ssh-keygen')) {
   if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
     Fail "Нет программы $tool. Включите «Клиент OpenSSH»: Параметры → Система → Дополнительные компоненты."
   }
+}
+
+if ($BackupPublicKeyFile -and !(Test-Path -LiteralPath $BackupPublicKeyFile -PathType Leaf)) {
+  Fail 'Файл открытого ключа для ранее подписанного архива не найден.'
 }
 
 if ($Drill) { Write-Host 'Учения: рабочий сервер не затрагивается, бот и сторож DuckDNS на новом сервере будут выключены.' -ForegroundColor Yellow }
@@ -71,13 +79,39 @@ $ip = ''
 while ($true) {
   $ip = (Read-Host '  IP нового сервера').Trim()
   $parsed = $null
-  if ([System.Net.IPAddress]::TryParse($ip, [ref]$parsed) -and $parsed.AddressFamily -eq 'InterNetwork') { break }
+  if ([System.Net.IPAddress]::TryParse($ip, [ref]$parsed) -and $parsed.AddressFamily -eq 'InterNetwork') {
+    $ip = $parsed.ToString()
+    break
+  }
   Write-Host '  Нужен IPv4-адрес вида 203.0.113.10 — он есть в письме или кабинете хостинга.'
 }
 $target = "root@$ip"
 
 $sshDir = Join-Path $env:USERPROFILE '.ssh'
 if (-not (Test-Path -LiteralPath $sshDir)) { New-Item -ItemType Directory -Path $sshDir | Out-Null }
+if (-not $SshHostPublicKey) {
+  Write-Host '  В консоли хостера для этого VPS выполните cat /etc/ssh/ssh_host_ed25519_key.pub'
+  $SshHostPublicKey = Read-Host '  Вставьте строку ssh-ed25519 из консоли'
+}
+if ($SshHostPublicKey.Trim() -cnotmatch '^ssh-ed25519 ([A-Za-z0-9+/]{68})(?:[ \t][^\r\n]*)?$') {
+  Fail 'Нужен открытый ключ ssh-ed25519 из консоли нового VPS'
+}
+$encodedHostKey = $Matches[1]
+$hostBytes = [Convert]::FromBase64String($encodedHostKey)
+if ([BitConverter]::ToString($hostBytes, 0, 4) -ne '00-00-00-0B' -or
+    [Text.Encoding]::ASCII.GetString($hostBytes, 4, 11) -cne 'ssh-ed25519' -or
+    [BitConverter]::ToString($hostBytes, 15, 4) -ne '00-00-00-20') {
+  Fail 'Некорректный открытый ключ SSH'
+}
+$knownHosts = Join-Path $sshDir "family-vpn-$ip.known-hosts"
+try {
+  [IO.File]::WriteAllText($knownHosts, "$ip ssh-ed25519 $encodedHostKey`n", [Text.Encoding]::ASCII)
+} catch {
+  Fail "Не удалось сохранить подтверждённый ключ SSH для $ip"
+}
+$hostOpts = @('-F', 'none', '-o', 'StrictHostKeyChecking=yes', '-o', "UserKnownHostsFile=`"$knownHosts`"",
+  '-o', 'GlobalKnownHostsFile=NUL', '-o', 'UpdateHostKeys=no', '-o', 'HostKeyAlgorithms=ssh-ed25519')
+
 $key = Join-Path $sshDir 'family-vpn'
 if (-not (Test-Path -LiteralPath $key)) {
   # строка аргументов целиком: так пустая фраза-пароль -N "" доходит до ssh-keygen в любой версии PowerShell
@@ -85,17 +119,16 @@ if (-not (Test-Path -LiteralPath $key)) {
   if (-not (Test-Path -LiteralPath $key)) { Fail 'Не удалось создать SSH-ключ' }
   Ok "Создан ключ для входа на серверы «Nomad VPN»: $key"
 }
-$opts = @('-i', $key, '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ServerAliveInterval=30')
+$opts = $hostOpts + @('-i', $key, '-o', 'ServerAliveInterval=30')
 
 & ssh @opts -o BatchMode=yes -o ConnectTimeout=15 $target 'true' 2>$null
 if ($LASTEXITCODE -ne 0) {
-  Write-Host '  Сейчас сервер спросит пароль root — один раз: дальше вход будет по ключу.'
+  Write-Host '  Если ключ VPS совпал, SSH запросит пароль root для настройки входа по ключу.'
   # \r из Windows убираем: с ним строка в authorized_keys может не прочитаться
-  Get-Content -LiteralPath "$key.pub" | & ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 $target 'umask 077; mkdir -p ~/.ssh && tr -d ''\r'' >> ~/.ssh/authorized_keys'
+  Get-Content -LiteralPath "$key.pub" | & ssh @hostOpts -o ConnectTimeout=15 $target 'umask 077; mkdir -p ~/.ssh && tr -d ''\r'' >> ~/.ssh/authorized_keys'
   & ssh @opts -o BatchMode=yes -o ConnectTimeout=15 $target 'true' 2>$null
   if ($LASTEXITCODE -ne 0) {
-    Fail ("Не удалось войти на $ip. Проверьте IP и пароль root. Если раньше по этому IP был другой сервер, " +
-      "выполните: ssh-keygen -R $ip — и запустите скрипт снова.")
+    Fail "Не удалось войти на $ip. Сверьте IP, открытый ключ VPS в консоли хостера и пароль root."
   }
 }
 Ok "Вход на $ip по ключу работает"
@@ -120,9 +153,16 @@ Step '5/5 Переезд (5–10 минут)'
 Write-Host '  Сервер попросит закрытый ключ age: вставьте строку AGE-SECRET-KEY-1… (или все три строки'
 Write-Host '  из менеджера паролей) — правый щелчок или Ctrl+V — и нажмите Enter. На экране ключ не появится.'
 $flags = if ($Drill) { '--drill' } else { '--yes' }
+if ($AllowUnsignedBackup) { $flags += ' --allow-unsigned-backup' }
+if ($BackupPublicKeyFile) {
+  $pub = (Resolve-Path -LiteralPath $BackupPublicKeyFile).Path
+  & scp @opts -q $pub "${target}:$RemoteBackupPub"
+  if ($LASTEXITCODE -ne 0) { Fail 'Не удалось передать открытый ключ подписи.' }
+  $flags += " --backup-public-key-file $RemoteBackupPub"
+}
 & ssh -t @opts $target "bash ~/sub-website/server/scripts/restore.sh $flags $RemoteBackup"
 $code = $LASTEXITCODE
-& ssh @opts $target "rm -f $RemoteBackup" 2>$null
+& ssh @opts $target "rm -f $RemoteBackup $RemoteBackupPub" 2>$null
 if ($code -ne 0) {
   Fail 'Переезд остановился — причина в сообщениях выше. Старый сервер не тронут. Запустите скрипт снова; если повторится — пришлите снимок экрана.'
 }
@@ -135,5 +175,5 @@ if ($Drill) {
   Write-Host '  1. Сразу выключите СТАРЫЙ сервер в кабинете хостинга (не удаляйте пару дней): иначе бот будет работать на двух серверах.'
   Write-Host '  2. Проверьте у бота /status; бэкап с нового сервера придёт в течение 10 минут.'
   Write-Host '  3. Семье: выключить и включить VPN. Ключи прежние.'
-  Write-Host "  Вход на новый сервер: ssh -i $key root@$ip"
+  Write-Host "  Вход на новый сервер: ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=`"$knownHosts`" -i `"$key`" root@$ip"
 }

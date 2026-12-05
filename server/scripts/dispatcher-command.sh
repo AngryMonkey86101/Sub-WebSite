@@ -45,13 +45,8 @@ backup() {
 
 # Сертификаты Caddy (том caddy_data) — tar.gz, зашифрованный теми же ключами, что и бэкап
 caddy_data() {
-  local args=() r
-  for r in "$(setting BACKUP_AGE_RECIPIENT)" "$(setting DISPATCHER_AGE_RECIPIENT)"; do
-    [ -z "$r" ] || args+=(-r "$r")
-  done
-  [ "${#args[@]}" -gt 0 ] || die "В .env нет ключей age (BACKUP_AGE_RECIPIENT)"
   compose run --rm --no-deps -T --entrypoint tar caddy czf - -C /data . \
-    | compose run --rm --no-deps -T --entrypoint age portal "${args[@]}"
+    | compose run --rm --no-deps -T portal "${CLI[@]}" backup-caddy --stdout
 }
 
 VERSION_FILE="$APP/.version"
@@ -121,6 +116,7 @@ case "$COMMAND" in
     backup
     ;;
   freeze)
+    [ -n "$(setting BACKUP_AGE_RECIPIENT)" ] || die "В .env нет ключей age (BACKUP_AGE_RECIPIENT)"
     # сначала остановить — после финального бэкапа портал уже ничего не запишет
     touch "$MARK"
     compose stop portal caddy >/dev/null 2>&1

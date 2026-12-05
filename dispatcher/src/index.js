@@ -71,7 +71,7 @@ async function cycle() {
     lastSweep = Date.now();
     try {
       hang.cycle.step('уборка заказов');
-      await d.orders.sweep({ clouds: d.clouds, notify: d.notify, protects: d.planned.protects });
+      await d.orders.sweep({ clouds: d.clouds, notify: d.notify, protects: d.planned.protects, retirementReady: d.planned.retirementReady });
     } catch (err) {
       console.error('Уборка заказов:', err?.message);
     }

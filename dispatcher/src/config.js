@@ -86,16 +86,17 @@ function loadConfig(env = process.env) {
   if (!/^[\w./-]{1,100}$/.test(repoRef)) throw new ConfigError('REPO_REF: ветка или тег');
   const rotationAt = env.ROTATION_TIME?.trim() || '04:00';
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(rotationAt)) throw new ConfigError('ROTATION_TIME: время по Москве, например 04:00');
-
   return {
     portalHost,
+    backupPublicKey: env.BACKUP_SIGNING_PUBLIC_KEY?.trim() || null,
     // плановая смена сервера (schedule.js): раз в everyDays дней в at по Москве, новый сервер —
     // за overlapHours часов до неё
     // переезд (migrate.js): откуда новый сервер берёт код и сколько держать старый после переезда
     migration: {
       repoUrl: repoUrl,
       repoRef: repoRef,
-      keepOldHours: number('MIGRATE_KEEP_OLD_H', 2, { min: 0, max: 72 })
+      keepOldHours: number('MIGRATE_KEEP_OLD_H', 2, { min: 0, max: 72 }),
+      maxBackupAge: number('MIGRATE_MAX_BACKUP_AGE_MIN', 180, { min: 10, max: 10080 }) * MINUTE
     },
     rotation: {
       // плановая смена по расписанию; 0 — выключена: сервер работает, пока его не заблокируют

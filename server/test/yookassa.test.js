@@ -74,7 +74,7 @@ function fakeYooKassa() {
       };
       payments.set(id, payment);
       byKey.set(key, id);
-      return json(200, payment);
+      return json(200, state.paymentResponse ? await state.paymentResponse(payment) : payment);
     }
     if (init.method === 'POST' && pathname === '/v3/refunds') {
       const key = init.headers['Idempotence-Key'];
@@ -89,7 +89,12 @@ function fakeYooKassa() {
         ...(state.refundStatus === 'canceled' ? { cancellation_details: { party: 'yoo_money', reason: 'insufficient_funds' } } : {})
       };
       refunds.push({ key, refund, body });
-      return json(200, refund);
+      return json(200, state.refundResponse ? await state.refundResponse(refund) : refund);
+    }
+    const refundMatch = /^\/v3\/refunds\/([\w-]+)$/.exec(pathname);
+    if (init.method === 'GET' && refundMatch) {
+      const known = refunds.find((record) => record.refund.id === refundMatch[1]);
+      return known ? json(200, known.refund) : json(404, { type: 'error', description: 'Refund not found' });
     }
     const match = /^\/v3\/payments\/([\w-]+)$/.exec(pathname);
     if (init.method === 'GET' && match) {
@@ -122,17 +127,18 @@ function setup() {
   const delivered = [];
   const notify = plainNotify(notes);
   const portal = createPortal({ db, config, amnezia, notify, now });
-  const shop = createShop({
+  const makeShop = (url = 'https://t.me/family_vpn_bot') => createShop({
     db,
     config,
     portal,
     yookassa: createYooKassa({ settings: config.yookassa, fetch: yk.fetch }),
-    returnUrl: () => 'https://t.me/family_vpn_bot',
+    returnUrl: () => url,
     notify,
     deliver: async (chat, screen) => delivered.push({ chat, ...plainScreen(screen) }),
     now,
     log: quiet
   });
+  const shop = makeShop();
   const client = plainClient(createClientBot({ config, shop, now }));
   const admin = plainAdmin(createBotCommands({ portal, config, shop, now }));
   const form = (fields) => new URLSearchParams(fields);
@@ -154,7 +160,7 @@ function setup() {
     await shop.poll();
     return made;
   };
-  return { db, yk, notes, delivered, portal, shop, client, admin, tap, orderOf, paidOrder, now, advance: (ms) => { clock += ms; } };
+  return { db, yk, notes, delivered, portal, shop, makeShop, client, admin, tap, orderOf, paidOrder, now, advance: (ms) => { clock += ms; } };
 }
 
 test('ЮKassa: настройки — оба ключа или ни одного, формат ключей', () => {
@@ -179,13 +185,14 @@ test('ЮKassa: заказ сразу получает платёж и кнопк
 
   // запрос к ЮKassa: сумма, списание сразу, возврат в бота, номер заказа, ключ идемпотентности
   const created = yk.calls.find((c) => c.method === 'POST');
-  assert.equal(created.headers['Idempotence-Key'], `family-vpn-order-${id}`);
+  assert.match(order.payment_key, /^[a-f0-9-]{36}$/);
+  assert.equal(created.headers['Idempotence-Key'], order.payment_key);
   assert.deepEqual(created.body, {
     amount: { value: '500.00', currency: 'RUB' },
     capture: true,
     confirmation: { type: 'redirect', return_url: 'https://t.me/family_vpn_bot' },
     description: `Доступ на 1 месяц, 2 устройства, заказ №${id}`,
-    metadata: { order_id: String(id) }
+    metadata: { order_id: String(id), operation_id: order.payment_key }
   });
   assert.ok(!notes.some((n) => /\/grant/.test(n)), 'админу не нужно ничего подтверждать');
 
@@ -237,12 +244,12 @@ test('ЮKassa: оплата не прошла, сумма не сходится,
   assert.equal(portal.memberByChat('601'), null);
   assert.match(notes.at(-1), new RegExp(`Заказ №${b.id}: оплачено 5\\.00 RUB вместо 500\\.00 RUB`));
 
-  // ЮKassa недоступна при оформлении — заказа нет, покупателю понятный текст, админу причина
+  // Если результат запроса неизвестен, заказ сохраняется и ждёт сверки.
   yk.state.down = true;
   const failed = await tap('602', 'order:1m:2:500');
-  assert.match(failed.text, /Оплата сейчас недоступна/);
-  assert.match(notes.at(-1), /ЮKassa не создала платёж — ЮKassa недоступна \(ETIMEDOUT\)/);
-  assert.equal(shop.pendingOrder('602'), null);
+  assert.match(failed.text, /ЮKassa проверяет состояние платежа/);
+  assert.match(notes.at(-1), /ЮKassa не подтвердила создание платежа — ЮKassa недоступна \(ETIMEDOUT\)/);
+  assert.equal(shop.pendingOrder('602').payment_open, 1);
   // недоступна при проверке — заказ ждёт следующей проверки
   yk.state.down = false;
   const c = await orderOf('603');
@@ -255,6 +262,7 @@ test('ЮKassa: оплата не прошла, сумма не сходится,
   yk.state.rejectKeys = true;
   const rejected = await tap('604', 'order:1m:2:500');
   assert.match(rejected.text, /Оплата сейчас недоступна/);
+  assert.equal(shop.pendingOrder('604'), null);
   assert.match(notes.at(-1), /не приняла ключи магазина/);
   assert.ok(notes.every((n) => !n.includes(SECRET)), 'секретный ключ не попадает в сообщения');
   db.close();
@@ -292,7 +300,7 @@ test('ЮKassa: оплачен заказ, который покупатель у
   db.close();
 });
 
-test('ЮKassa: опрос — первый час каждую минуту, потом раз в 10 минут, через 7 дней бросаем', async () => {
+test('ЮKassa: старый платёж переходит на сверку и может подтвердиться позднее', async () => {
   const { db, yk, shop, orderOf, advance } = setup();
   const { order } = await orderOf('800');
   const gets = () => yk.calls.filter((c) => c.method === 'GET').length;
@@ -315,8 +323,104 @@ test('ЮKassa: опрос — первый час каждую минуту, п�
   assert.equal(db.prepare('SELECT status, payment_open FROM orders WHERE id = ?').get(order.id).payment_open, 1);
   advance(5 * DAY);
   await shop.poll();
-  assert.equal(db.prepare('SELECT payment_open, chat FROM orders WHERE id = ?').get(order.id).chat, null, 'через 7 дней — ни опроса, ни чата');
+  const read = () => db.prepare('SELECT status, payment_open, payment_review, chat FROM orders WHERE id = ?').get(order.id);
+  assert.deepEqual({ ...read() }, { status: 'review', payment_open: 1, payment_review: 'overdue', chat: '800' });
+  assert.equal(shop.seats().reserved, 0);
+  yk.succeed(order.payment_id);
+  assert.equal(await shop.paymentNotice(order.payment_id), 'paid');
+  assert.deepEqual({ ...read() }, { status: 'paid', payment_open: 0, payment_review: null, chat: null });
   db.close();
+});
+
+test('ЮKassa: отмена во время оформления скрывает ссылку и сохраняет связь с поздней оплатой', async (t) => {
+  const { db, yk, shop, portal, delivered } = setup();
+  t.after(() => db.close());
+  const started = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  yk.state.paymentResponse = async (payment) => {
+    started.resolve(payment);
+    return reply.promise;
+  };
+
+  const placing = shop.createOrder('820', '1m', 1);
+  const payment = await started.promise;
+  const order = shop.pendingOrder('820');
+  assert.equal(order.payment_open, 1);
+  assert.equal(order.payment_id, null);
+  await assert.rejects(shop.grantOrder(order.id), /ждёт подтверждения ЮKassa/);
+  shop.cancelOrder(order.id, { chat: '820' });
+  reply.resolve(payment);
+  await assert.rejects(placing, /уже отменён/);
+
+  const stored = db.prepare('SELECT payment_id, payment_url, chat FROM orders WHERE id = ?').get(order.id);
+  assert.deepEqual({ ...stored }, { payment_id: payment.id, payment_url: null, chat: '820' });
+  assert.equal(shop.seats().reserved, 1);
+  yk.succeed(payment.id);
+  await Promise.all([shop.poll(), shop.paymentNotice(payment.id)]);
+  assert.equal(portal.memberByChat('820').device_limit, 1);
+  assert.equal(shop.seats().reserved, 0);
+  assert.equal(delivered.filter((item) => /Оплата получена/.test(item.text)).length, 1);
+});
+
+test('ЮKassa: после потери ответа новый экземпляр магазина повторяет тот же запрос', async (t) => {
+  const { db, yk, shop, makeShop, portal } = setup();
+  t.after(() => db.close());
+  yk.state.paymentResponse = () => { throw new TypeError('response lost'); };
+  const { order, paymentUrl } = await shop.createOrder('821', '1m', 1);
+  assert.equal(paymentUrl, null);
+  assert.equal(yk.payments.size, 1);
+  const [payment] = yk.payments.values();
+  yk.succeed(payment.id);
+  delete payment.confirmation;
+
+  await makeShop('https://t.me/renamed_bot').poll();
+  const attempts = yk.calls.filter((call) => call.method === 'POST');
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0], attempts[1]);
+  assert.equal(yk.payments.size, 1);
+  assert.equal(portal.memberByChat('821').device_limit, 1);
+  assert.equal(db.prepare('SELECT status FROM orders WHERE id = ?').get(order.id).status, 'paid');
+});
+
+test('ЮKassa: после срока безопасного повтора создание уходит на сверку', async (t) => {
+  const { db, yk, shop, makeShop, advance } = setup();
+  t.after(() => db.close());
+  yk.state.down = true;
+  const { order } = await shop.createOrder('822', '1m', 1);
+  yk.state.down = false;
+  advance(DAY);
+  await makeShop().poll();
+  const checked = db.prepare('SELECT status, payment_review, payment_key FROM orders WHERE id = ?').get(order.id);
+  assert.deepEqual({ ...checked }, { status: 'review', payment_review: 'creation', payment_key: order.payment_key });
+  assert.equal(yk.calls.filter((call) => call.method === 'POST').length, 1);
+  assert.equal(shop.seats().reserved, 0);
+});
+
+test('ЮKassa: второй покупатель не получает последнее место, а поздняя оплата видна на сверке', async (t) => {
+  const { db, yk, shop, portal, delivered, advance } = setup();
+  t.after(() => db.close());
+  shop.saveSettings(new URLSearchParams({ seats: '1', trial_enabled: '1', trial_days: '1', trial_devices: '1' }));
+  const [first, second] = await Promise.allSettled([
+    shop.createOrder('823', '1m', 1),
+    shop.createOrder('824', '1m', 1)
+  ]);
+  assert.equal(first.status, 'fulfilled');
+  assert.equal(second.status, 'rejected');
+  assert.match(second.reason.message, /Свободных мест/);
+  const { order } = first.value;
+  assert.deepEqual(shop.seats(), { total: 1, used: 0, reserved: 1, free: 0 });
+  await assert.rejects(shop.startTrial('824'), /Свободных мест/);
+
+  advance(8 * DAY);
+  await shop.poll();
+  await shop.startTrial('824');
+  yk.succeed(order.payment_id);
+  assert.equal(await shop.paymentNotice(order.payment_id), 'review');
+  assert.equal(portal.memberByChat('823'), null);
+  assert.equal(shop.seats().used, 1);
+  assert.equal(shop.status().paymentReview[0].payment_review, 'capacity');
+  assert.equal(await shop.paymentNotice(order.payment_id), 'ignored');
+  assert.equal(delivered.filter((item) => /передан администратору/.test(item.text)).length, 1);
 });
 
 test('ЮKassa: HTTP-уведомление — сразу 200, платёж перепроверяется у API', async () => {
@@ -400,7 +504,8 @@ test('возврат через ЮKassa: подтверждение в боте,
   // остаток — полный: места этого заказа заканчиваются сейчас; ключ на паузе
   assert.match(await admin.run('/refund', [String(id)]), /Вернуть 400 ₽[\s\S]*доступ по заказу закончится сразу/);
   assert.match(await admin.run('/refund_confirm', []), /возвращено 400 ₽[\s\S]*Доступ закончен, ключи на паузе/);
-  assert.equal(yk.refunds[1].key, `family-vpn-refund-${id}-100-400-0`);
+  assert.notEqual(yk.refunds[1].key, yk.refunds[0].key);
+  assert.equal(db.prepare('SELECT id FROM refund_operations WHERE provider_id = ?').get(yk.refunds[1].refund.id).id, yk.refunds[1].key);
   const after = portal.memberByChat('1500');
   assert.equal(after.status, 'active', 'на паузе ключи, а не участник');
   assert.equal(after.paid_until, now());
@@ -429,7 +534,7 @@ test('возврат: продление — срок уменьшается н�
   assert.ok(until > firstUntil);
   const preview = shop.refundPreview(renew.id);
   assert.equal(preview.newUntil, firstUntil, 'продление отменяется целиком');
-  assert.match(await admin.run('/refund', [String(renew.id)]), /срок ключа заказа уменьшится на 1 месяц/);
+  assert.match(await admin.run('/refund', [String(renew.id)]), /после пересчёта срок ключа — до/);
   await shop.refundOrder(renew.id);
   const member = portal.memberByChat('1600');
   assert.notEqual(member.status, 'paused', 'первый месяц ещё оплачен');
@@ -441,17 +546,17 @@ test('возврат: продление — срок уменьшается н�
   yk.state.refundStatus = 'canceled';
   await assert.rejects(shop.refundOrder(other.id), /ЮKassa отклонила возврат \(insufficient_funds\)/);
   assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(other.id).refunded, 0);
-  yk.state.refundStatus = 'succeeded';
   yk.state.down = true;
-  await assert.rejects(shop.refundOrder(other.id), /Возврат не сделан: ЮKassa недоступна/);
+  assert.equal((await shop.refundOrder(other.id)).pending, true);
   yk.state.down = false;
   // после отказа — новый ключ идемпотентности, после обрыва связи — тот же
-  const keys = yk.calls.filter((c) => c.pathname === '/v3/refunds').map((c) => c.headers['Idempotence-Key']);
-  assert.deepEqual(keys.slice(-2), [`family-vpn-refund-${other.id}-0-500-0`, `family-vpn-refund-${other.id}-0-500-1`]);
-  // ещё обрабатывается банком — учтён, админ видит пометку
   yk.state.refundStatus = 'pending';
-  assert.match(await admin.run('/refund', [String(other.id)]), /Вернуть 500 ₽/);
-  assert.match(await admin.run('/refund_confirm', []), /ЮKassa ещё обрабатывает возврат/);
+  await shop.poll();
+  const keys = yk.calls.filter((c) => c.pathname === '/v3/refunds').map((c) => c.headers['Idempotence-Key']);
+  assert.notEqual(keys.at(-2), keys.at(-3));
+  assert.equal(keys.at(-1), keys.at(-2));
+  assert.match(await admin.run('/refund', [String(other.id)]), /уже проверяется/);
+  assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(other.id).refunded, 0);
   yk.state.refundStatus = 'succeeded';
 
   // ручная оплата: API не вызывается, админ возвращает сам
@@ -465,6 +570,156 @@ test('возврат: продление — срок уменьшается н�
   assert.equal(yk.refunds.length, calls);
   assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(manual).refunded, 300);
   db.close();
+});
+
+test('возврат: два подтверждения одного заказа одновременно резервируют сумму один раз', async (t) => {
+  const { db, yk, shop, paidOrder } = setup();
+  t.after(() => db.close());
+  const { id } = await paidOrder('1603');
+  const started = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  yk.state.refundResponse = (refund) => {
+    started.resolve(refund);
+    return reply.promise;
+  };
+  const first = shop.refundOrder(id, '80');
+  const refund = await started.promise;
+  await assert.rejects(shop.refundOrder(id, '80'), /уже проверяется/);
+  assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(id).refunded, 0);
+  reply.resolve(refund);
+  assert.equal((await first).pending, false);
+  assert.equal(yk.refunds.length, 1);
+  assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(id).refunded, 80);
+});
+
+test('возврат: отмена сохраняет срок, успешная сверка меняет учёт и доступ один раз', async (t) => {
+  const { db, yk, shop, paidOrder, portal, delivered, now } = setup();
+  t.after(() => db.close());
+  const { id } = await paidOrder('1604', 'order:1m:1:300');
+  const { id: memberId, paid_until: until } = portal.memberByChat('1604');
+  const readRefund = () => db.prepare('SELECT refunded FROM orders WHERE id = ?').get(id).refunded;
+  const readUntil = () => portal.memberById(memberId).paid_until;
+  yk.state.refundStatus = 'pending';
+  assert.equal((await shop.refundOrder(id)).pending, true);
+  const rejected = yk.refunds.at(-1).refund;
+  assert.equal(readRefund(), 0);
+  assert.equal(readUntil(), until);
+  rejected.status = 'canceled';
+  await shop.poll();
+  assert.equal(readRefund(), 0);
+  assert.equal(readUntil(), until);
+  assert.equal(shop.status().refundsInProgress.length, 0);
+
+  const next = await shop.refundOrder(id);
+  assert.equal(next.pending, true);
+  assert.notEqual(next.refundId, rejected.id);
+  assert.equal(await shop.refundNotice(next.refundId), 'pending');
+  assert.equal(readRefund(), 0);
+  yk.refunds.at(-1).refund.status = 'succeeded';
+  await Promise.all([shop.refundNotice(next.refundId), shop.poll()]);
+  assert.equal(readRefund(), 300);
+  assert.equal(readUntil(), now());
+  assert.equal(delivered.filter((item) => /Вам вернули/.test(item.text)).length, 1);
+});
+
+test('возврат: потерянный ответ восстанавливается с тем же ключом после перезапуска', async (t) => {
+  const { db, yk, shop, makeShop, paidOrder } = setup();
+  t.after(() => db.close());
+  const { id } = await paidOrder('1605');
+  yk.state.refundResponse = () => { throw new TypeError('response lost'); };
+  assert.equal((await shop.refundOrder(id, '80')).pending, true);
+  await makeShop().poll();
+  const attempts = yk.calls.filter((c) => c.pathname === '/v3/refunds');
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0], attempts[1]);
+  assert.equal(yk.refunds.length, 1);
+  assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(id).refunded, 80);
+});
+
+test('сроки: подтверждённый возврат первой покупки сохраняет продление и подарок', async (t) => {
+  const { db, yk, shop, portal, paidOrder, advance, now } = setup();
+  t.after(() => db.close());
+  const first = await paidOrder('1650', 'order:1m:1:300');
+  const member = portal.memberByChat('1650');
+  const [slot] = portal.slotsOf(member.id);
+  await paidOrder('1650', `rorder:${slot.id}:1m:300`);
+  await shop.gift(member.code, '5');
+  const before = portal.memberById(member.id).paid_until;
+
+  advance(8 * DAY);
+  yk.state.refundStatus = 'pending';
+  const requested = await shop.refundOrder(first.id);
+  assert.equal(requested.pending, true);
+  assert.equal(portal.memberById(member.id).paid_until, before);
+  advance(DAY);
+  yk.refunds.at(-1).refund.status = 'succeeded';
+  await shop.refundNotice(requested.refundId);
+  assert.equal(portal.memberById(member.id).paid_until, now() + before - slot.until);
+  assert.ok(portal.slotsOf(member.id)[0].until > now());
+});
+
+test('сроки: возврат уже использованной покупки сохраняет первоначальные даты продления', async (t) => {
+  const { db, shop, portal, paidOrder, advance, now } = setup();
+  t.after(() => db.close());
+  const first = await paidOrder('1651', 'order:1m:1:300');
+  const member = portal.memberByChat('1651');
+  const [slot] = portal.slotsOf(member.id);
+  await paidOrder('1651', `rorder:${slot.id}:1m:300`);
+  const before = portal.memberById(member.id).paid_until;
+  advance(slot.until - now() + DAY);
+  const result = await shop.refundOrder(first.id);
+  assert.equal(result.newUntil, null);
+  assert.equal(portal.memberById(member.id).paid_until, before);
+});
+
+test('сроки: заказ на продление владеет сроком места, созданного взамен удалённого', async (t) => {
+  const { db, yk, shop, portal, paidOrder, now } = setup();
+  t.after(() => db.close());
+  const first = await paidOrder('1652', 'order:1m:1:300');
+  const member = portal.memberByChat('1652');
+  const [slot] = portal.slotsOf(member.id);
+  const { order } = await shop.createOrder('1652', '1m', 1, { renew: slot.id });
+  db.prepare('DELETE FROM slots WHERE id = ?').run(slot.id);
+  const unrelated = await paidOrder('1653', 'order:1m:1:300');
+  assert.notEqual(portal.slotsOf(portal.memberByChat('1653').id)[0].id, slot.id);
+  yk.succeed(order.payment_id);
+  await shop.paymentNotice(order.payment_id);
+  const [replacement] = portal.slotsOf(member.id);
+  assert.equal(replacement.order_id, order.id);
+  assert.notEqual(replacement.id, slot.id);
+
+  assert.equal((await shop.refundOrder(first.id)).termReview, false);
+  assert.equal(portal.slotsOf(member.id)[0].until, replacement.until);
+  await shop.refundOrder(order.id);
+  assert.equal(portal.slotsOf(member.id)[0].until, now());
+  assert.equal(portal.slotsOf(portal.memberByChat('1653').id)[0].order_id, unrelated.id);
+});
+
+test('сроки: старая история восстанавливается по точным связям, расхождение сохраняет текущий срок', async (t) => {
+  const { db, portal, makeShop, paidOrder, now } = setup();
+  t.after(() => db.close());
+  const first = await paidOrder('1654', 'order:1m:1:300');
+  const member = portal.memberByChat('1654');
+  const [slot] = portal.slotsOf(member.id);
+  await paidOrder('1654', `rorder:${slot.id}:1m:300`);
+  const later = portal.memberById(member.id).paid_until;
+  const ambiguous = await paidOrder('1655', 'order:1m:1:300');
+  const other = portal.memberByChat('1655');
+  const otherUntil = other.paid_until + DAY;
+  db.exec('DELETE FROM slot_terms; UPDATE orders SET term_slots_recorded = 0');
+  db.prepare('UPDATE slots SET until = ? WHERE member_id = ?').run(otherUntil, other.id);
+  db.prepare('UPDATE members SET paid_until = ? WHERE id = ?').run(otherUntil, other.id);
+
+  const restarted = makeShop();
+  assert.equal(portal.memberById(member.id).paid_until, later);
+  assert.equal(portal.memberById(other.id).paid_until, otherUntil);
+  await restarted.refundOrder(first.id);
+  assert.equal(portal.memberById(member.id).paid_until, now() + later - slot.until);
+
+  const refund = await restarted.refundOrder(ambiguous.id);
+  assert.equal(refund.termReview, true);
+  assert.equal(portal.memberById(other.id).paid_until, otherUntil);
+  assert.deepEqual(restarted.status().accessReview.map((order) => order.id), [ambiguous.id]);
 });
 
 test('отчёт о продажах: выручка за вычетом возвратов, тарифы, новые и продления, пробный период, лимит самозанятого', async () => {
@@ -524,8 +779,8 @@ test('админка: отчёт и кнопка «Вернуть деньги»
     assert.match(page, /Отчёт за 30 дней[\s\S]*Оплат: <b>1<\/b> на 500 ₽/);
     assert.match(page, /Доход за 2026 год: 500 ₽ из 2 400 000 ₽/);
     assert.ok(page.includes(`action="/admin/orders/${id}/refund"`));
-    const post = (body) =>
-      fetch(`${base}/admin/orders/${id}/refund`, {
+    const post = (body, orderId = id) =>
+      fetch(`${base}/admin/orders/${orderId}/refund`, {
         method: 'POST',
         headers: { Cookie: cookie, Origin: PUBLIC_URL, 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams(body).toString(),
@@ -541,6 +796,22 @@ test('админка: отчёт и кнопка «Вернуть деньги»
     assert.match(after, /возвращено 500 ₽/);
     assert.ok(!after.includes(`action="/admin/orders/${id}/refund"`), 'вернуть больше нечего');
     assert.equal((await post({})).status, 409);
+
+    const other = await paidOrder('1801');
+    yk.state.refundStatus = 'pending';
+    const queued = await post({ amount: '' }, other.id);
+    assert.equal(queued.headers.get('location'), '/admin/shop?refund_pending=1#refunds');
+    const pending = await (await fetch(`${base}/admin/shop?refund_pending=1`, { headers: { Cookie: cookie } })).text();
+    assert.match(pending, /ЮKassa обрабатывает возврат/);
+    assert.ok(!pending.includes(`action="/admin/orders/${other.id}/refund"`));
+    const refund = yk.refunds.at(-1).refund;
+    const notice = await fetch(`${base}/yookassa/notify`, {
+      method: 'POST',
+      body: JSON.stringify({ type: 'notification', event: 'refund.succeeded', object: { id: refund.id } })
+    });
+    assert.equal(notice.status, 200);
+    assert.ok(yk.calls.some((call) => call.method === 'GET' && call.pathname === `/v3/refunds/${refund.id}`));
+    assert.equal(db.prepare('SELECT refunded FROM orders WHERE id = ?').get(other.id).refunded, 0);
   } finally {
     server.close();
     db.close();

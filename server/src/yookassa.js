@@ -6,7 +6,7 @@
 // в чат с ботом. Состояние платежа портал всегда узнаёт запросом GET /payments/{id}: телу
 // HTTP-уведомления не верим, его мог прислать кто угодно.
 //
-// Idempotence-Key — из номера заказа: повтор запроса после обрыва связи не создаст второй платёж.
+// Ключ создания платежа сохраняется у заказа до запроса и используется при его повторе.
 // Ни ключ магазина, ни адрес запроса в тексты ошибок не попадают.
 
 const API = 'https://api.yookassa.ru/v3';
@@ -53,20 +53,22 @@ function createYooKassa({ settings, fetch = globalThis.fetch, api = API }) {
   }
 
   // amount — целые рубли. description попадает на страницу оплаты и в чек самозанятого (до 128 символов).
-  async function createPayment({ orderId, amount, description, returnUrl }) {
+  async function createPayment({ orderId, amount, description, returnUrl, key }) {
     const payment = await call('POST', '/payments', {
-      idempotenceKey: `family-vpn-order-${orderId}`,
+      idempotenceKey: key,
       body: {
         amount: { value: `${amount}.00`, currency: 'RUB' },
         capture: true,
         confirmation: { type: 'redirect', return_url: returnUrl },
         description: description.slice(0, 128),
-        metadata: { order_id: String(orderId) }
+        metadata: { order_id: String(orderId), operation_id: key }
       }
     });
-    const url = payment?.confirmation?.confirmation_url;
-    if (!payment?.id || !url) throw new YooKassaError('ЮKassa не вернула ссылку на оплату');
-    return { id: payment.id, status: payment.status, url };
+    if (typeof payment?.id !== 'string' || !/^[0-9a-zA-Z-]{1,64}$/.test(payment.id)) {
+      throw new YooKassaError('ЮKassa не вернула номер платежа');
+    }
+    const url = payment.confirmation?.confirmation_url;
+    return { id: payment.id, url: payment.status === 'pending' && typeof url === 'string' && url.startsWith('https://') ? url : null };
   }
 
   // Состояние платежа: pending, waiting_for_capture, succeeded, canceled
@@ -79,6 +81,7 @@ function createYooKassa({ settings, fetch = globalThis.fetch, api = API }) {
       paid: payment.paid === true,
       amount: payment.amount,
       orderId: payment.metadata?.order_id ?? null,
+      operationId: payment.metadata?.operation_id ?? null,
       cancelReason: payment.cancellation_details?.reason ?? null
     };
   }
@@ -90,11 +93,28 @@ function createYooKassa({ settings, fetch = globalThis.fetch, api = API }) {
       idempotenceKey: key,
       body: { payment_id: paymentId, amount: { value: `${amount}.00`, currency: 'RUB' }, description: description.slice(0, 250) }
     });
-    if (!refund?.id) throw new YooKassaError('ЮKassa не вернула номер возврата');
-    return { id: refund.id, status: refund.status, cancelReason: refund.cancellation_details?.reason ?? null };
+    return readRefund(refund);
   }
 
-  return { createPayment, getPayment, createRefund };
+  async function getRefund(id) {
+    if (typeof id !== 'string' || !/^[0-9a-zA-Z-]{1,64}$/.test(id)) throw new YooKassaError('Неверный номер возврата');
+    return readRefund(await call('GET', `/refunds/${id}`));
+  }
+
+  function readRefund(refund) {
+    if (typeof refund?.id !== 'string' || !/^[0-9a-zA-Z-]{1,64}$/.test(refund.id)) {
+      throw new YooKassaError('ЮKassa не вернула номер возврата');
+    }
+    return {
+      id: refund.id,
+      paymentId: refund.payment_id,
+      amount: refund.amount,
+      status: refund.status,
+      cancelReason: refund.cancellation_details?.reason ?? null
+    };
+  }
+
+  return { createPayment, getPayment, createRefund, getRefund };
 }
 
 export { createYooKassa, YooKassaError };
