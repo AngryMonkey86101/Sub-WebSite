@@ -2,18 +2,15 @@ import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { openDatabase } from '../src/db.js';
-import { loadConfig, DAY, MINUTE, LIMITS } from '../src/config.js';
+import { loadConfig, DAY, MINUTE } from '../src/config.js';
 import { createAmneziaClient } from '../src/amnezia.js';
 import { createPortal } from '../src/portal.js';
 import { createApp } from '../src/app.js';
 import { startFakeAmnezia, DEVICE_ENDPOINT } from './fakeAmnezia.js';
 import { createTraffic, GB } from '../src/traffic.js';
 import { decodeVpnKey, encodeVpnKey } from '../src/vpnKey.js';
-import { encryptSecret, newToken, sha256 } from '../src/crypto.js';
+import { encryptSecret } from '../src/crypto.js';
 
 // Портал через настоящий HTTP поверх поддельного amnezia-api. Время подменено.
 
@@ -31,7 +28,6 @@ let base;
 let notifications;
 let traffic;
 let config;
-let scenario = 0;
 
 before(async () => {
   fake = await startFakeAmnezia({ apiKey: API_KEY });
@@ -47,7 +43,7 @@ before(async () => {
   const amnezia = createAmneziaClient({ baseUrl: config.amneziaApiUrl, apiKey: config.amneziaApiKey });
   portal = createPortal({ db, config, amnezia, notify: (text) => notifications.push(text), now });
   traffic = createTraffic({ db, amnezia, portal, notify: (text) => notifications.push(text), now, log: { error() {} } });
-  server = createServer(createApp({ portal, config: { ...config, trustProxy: true }, traffic, now }));
+  server = createServer(createApp({ portal, config, traffic, now }));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -59,16 +55,15 @@ after(async () => {
 });
 
 beforeEach(() => {
-  scenario += 1;
   fake.state.host = 'k4tq9v.duckdns.org';
   fake.state.failNext = 0;
 });
 
 // Браузер с собственными cookie
-function browser(url = base) {
+function browser() {
   const jar = {};
   async function request(method, path, fields, origin) {
-    const headers = { 'X-Forwarded-For': `192.0.2.${scenario}` };
+    const headers = {};
     const cookie = Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ');
     if (cookie) headers.Cookie = cookie;
     let body;
@@ -77,7 +72,7 @@ function browser(url = base) {
       if (origin) headers.Origin = origin;
       body = new URLSearchParams(fields).toString();
     }
-    const res = await fetch(url + path, { method, headers, body, redirect: 'manual' });
+    const res = await fetch(base + path, { method, headers, body, redirect: 'manual' });
     const setCookie = res.headers.get('set-cookie');
     if (setCookie) {
       const [pair] = setCookie.split(';');
@@ -307,27 +302,20 @@ test('админка показывает ключи вне портала: из
   }
 });
 
-test('ярлык открывает кабинет с отдельной ссылкой и переживает новую сессию браузера', async () => {
-  const { browser: b, accessToken } = await joinedMember();
+test('ярлык: манифест ведёт на личную ссылку, есть иконки и раздел в кабинете', async () => {
+  const { browser: b } = await joinedMember();
   const token = b.jar['__Host-sid'];
   const cabinet = await b.get('/');
-  assert.match(cabinet.text, /<link rel="manifest" href="\/manifest\.webmanifest" crossorigin="use-credentials">/);
-  assert.ok(!cabinet.text.includes(token));
+  assert.ok(cabinet.text.includes(`<link rel="manifest" href="/manifest.webmanifest?t=${token}">`));
   assert.match(cabinet.text, /data-install>Добавить на экран «Домой»<\/button>/);
   assert.match(cabinet.text, /На экран „Домой“/);
   assert.match(cabinet.text, /Добавить на главный экран/);
   assert.match(cabinet.headers.get('content-security-policy'), /manifest-src 'self'/);
 
-  const manifest = await fetch(`${base}/manifest.webmanifest`, { headers: { Cookie: `__Host-sid=${token}` } });
+  const manifest = await fetch(`${base}/manifest.webmanifest?t=${token}`);
   assert.match(manifest.headers.get('content-type'), /application\/manifest\+json/);
   const data = await manifest.json();
-  assert.match(data.start_url, /^\/m\/[A-Za-z0-9_-]{43}$/);
-  assert.notEqual(data.start_url, `/m/${token}`);
-  assert.notEqual(data.start_url, `/m/${accessToken}`);
-  const standalone = browser();
-  assert.equal((await standalone.get(data.start_url)).status, 303);
-  assert.match((await standalone.get('/')).text, /Мои устройства/);
-  assert.equal((await (await fetch(`${base}/manifest.webmanifest?t=${accessToken}`)).json()).start_url, `/m/${accessToken}`);
+  assert.equal(data.start_url, `/m/${token}`);
   assert.equal(data.display, 'standalone');
   assert.equal(data.id, '/');
   assert.deepEqual(data.icons.map((icon) => icon.sizes), ['192x192', '512x512', '512x512']);
@@ -342,130 +330,8 @@ test('ярлык открывает кабинет с отдельной ссы�
   assert.ok(!(await browser().get('/')).text.includes('rel="manifest"'), 'без входа ярлык не предлагается');
 
   const rotated = await b.post('/link');
-  assert.ok(personalLink(rotated.text));
-  assert.match(rotated.text, /<link rel="manifest" href="\/manifest\.webmanifest" crossorigin="use-credentials">/);
-  assert.equal((await browser().get(data.start_url)).status, 404, 'старый ярлык отозван вместе со ссылкой');
-});
-
-test('браузерные сессии истекают на сервере и отзываются при выходе', async () => {
-  const { browser: b, accessToken } = await joinedMember();
-  const oldCookie = b.jar['__Host-sid'];
-  assert.notEqual(oldCookie, accessToken);
-  const copied = browser();
-  copied.jar['__Host-sid'] = accessToken;
-  assert.match((await copied.get('/')).text, /Доступ только по приглашению/);
-  assert.equal((await browser().get(`/m/${oldCookie}`)).status, 404);
-
-  clock += LIMITS.browserSessionTtl;
-  try {
-    assert.match((await b.get('/')).text, /Доступ только по приглашению/);
-    await b.get(`/m/${accessToken}`);
-    assert.notEqual(b.jar['__Host-sid'], oldCookie);
-    const other = browser();
-    other.jar['__Host-sid'] = b.jar['__Host-sid'];
-    const logout = await b.post('/logout');
-    assert.equal(logout.status, 303);
-    assert.match(logout.headers.get('set-cookie'), /Max-Age=0/);
-    assert.match((await other.get('/')).text, /Доступ только по приглашению/);
-  } finally {
-    clock -= LIMITS.browserSessionTtl;
-  }
-});
-
-test('переход старой базы: личная ссылка получает конечный срок, прежние cookie не становятся сессиями', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'portal-sessions-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const path = join(dir, 'portal.sqlite');
-  const old = openDatabase(path);
-  const insertMember = old.prepare("INSERT INTO members (code, role, device_limit, status, created_at) VALUES (?, ?, 1, 'active', 1)");
-  const insertLink = old.prepare('INSERT INTO access_tokens (token_hash, member_id, created_at, via) VALUES (?, ?, 1, ?)');
-  const member = newToken();
-  const admin = newToken();
-  const telegram = newToken();
-  const memberId = insertMember.run('MEMX', 'member').lastInsertRowid;
-  insertLink.run(sha256(member), memberId, null);
-  insertLink.run(sha256(admin), insertMember.run('ADMX', 'admin').lastInsertRowid, null);
-  insertLink.run(sha256(telegram), memberId, 'tg');
-  old.close();
-  const migrated = openDatabase(path);
-  let at = Date.now();
-  const restored = createPortal({ db: migrated, config, amnezia: {}, notify: () => {}, now: () => at });
-  try {
-    const deadline = migrated.prepare('SELECT expires_at FROM access_tokens WHERE token_hash = ?').get(sha256(admin)).expires_at;
-    assert.ok(Math.abs(deadline - at - LIMITS.legacyAdminLinkTtl) < MINUTE);
-    assert.equal(restored.memberByToken(member), null);
-    assert.equal(restored.memberByToken(telegram), null);
-    assert.ok(restored.browserLogin(member).accessToken);
-    assert.equal(restored.browserLogin(admin).needsConfirmation, true);
-    assert.equal(restored.browserLogin(telegram), null);
-    at = deadline;
-    assert.equal(restored.browserLogin(admin), null);
-    assert.ok(restored.browserLogin(member).accessToken);
-  } finally {
-    migrated.close();
-  }
-});
-
-test('вход админа и новые действия требуют свежего одноразового подтверждения', async (t) => {
-  const admin = await joinedMember({ role: 'admin' });
-  assert.match((await admin.browser.get('/admin')).text, /Админка/);
-  const link = `/m/${admin.accessToken}`;
-  const sentCodes = [];
-  const telegram = {
-    adminCodeAvailable: () => true,
-    info: () => ({ configured: false }),
-    sendAdminCode: async (member, code) => sentCodes.push({ member, code })
-  };
-  const site = createServer(createApp({ portal, config, telegram, now }));
-  await new Promise((resolve) => site.listen(0, '127.0.0.1', resolve));
-  t.after(() => site.close());
-  const address = `http://127.0.0.1:${site.address().port}`;
-  const pending = browser(address);
-  const second = browser(address);
-  assert.equal((await pending.get(link)).headers.get('location'), '/admin/confirm');
-  const old = pending.jar['__Host-sid'];
-  assert.equal((await pending.get('/admin')).headers.get('location'), '/admin/confirm');
-  assert.equal((await pending.get('/')).headers.get('location'), '/admin/confirm');
-  assert.equal((await pending.post('/admin/invites', { devices: '1' })).headers.get('location'), '/admin/confirm');
-  assert.equal((await pending.post('/admin/confirm/send', {}, { origin: null })).status, 403);
-  assert.equal(sentCodes.length, 0);
-  assert.match((await pending.post('/admin/confirm/send')).text, /Код отправлен/);
-  assert.equal(sentCodes[0].member, admin.member.code);
-  assert.match(sentCodes[0].code, /^\d{8}$/);
-  await second.get(link);
-  assert.equal((await second.post('/admin/confirm', { code: sentCodes[0].code })).status, 403);
-  const confirmed = await pending.post('/admin/confirm', { code: sentCodes[0].code });
-  assert.equal(confirmed.headers.get('location'), '/admin');
-  assert.notEqual(pending.jar['__Host-sid'], old);
-  assert.equal(portal.memberByToken(old), null);
-  assert.equal((await pending.post('/admin/confirm', { code: sentCodes[0].code })).status, 403);
-  assert.equal((await pending.post('/admin/invites', { devices: '1' })).status, 200);
-
-  clock += LIMITS.adminFreshTtl;
-  try {
-    assert.equal((await pending.get('/admin')).status, 200);
-    assert.equal((await pending.post('/admin/invites', { devices: '1' })).status, 403);
-    const expiring = portal.issueAdminRecoveryCode(admin.member);
-    clock += LIMITS.adminCodeTtl;
-    try {
-      assert.equal((await pending.post('/admin/confirm', { code: expiring })).status, 403);
-    } finally {
-      clock -= LIMITS.adminCodeTtl;
-    }
-    const code = portal.issueAdminRecoveryCode(admin.member);
-    assert.equal((await pending.post('/admin/confirm', { code })).status, 303);
-    assert.equal((await pending.post('/admin/invites', { devices: '1' })).status, 200);
-    assert.equal((await second.post('/admin/confirm', { code })).status, 403);
-  } finally {
-    clock -= LIMITS.adminFreshTtl;
-  }
-  clock += LIMITS.adminSessionTtl;
-  try {
-    assert.equal((await pending.get('/admin')).status, 404, 'подтверждение не продлевает исходную сессию');
-    assert.equal((await pending.get(link)).headers.get('location'), '/admin/confirm');
-  } finally {
-    clock -= LIMITS.adminSessionTtl;
-  }
+  const newToken = personalLink(rotated.text);
+  assert.ok(rotated.text.includes(`/manifest.webmanifest?t=${newToken}`), 'после новой личной ссылки манифест ведёт на неё');
 });
 
 test('навигация админа: кабинет и админка, «Выйти из админки», «Выдать ещё ключ»', async () => {

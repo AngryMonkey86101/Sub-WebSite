@@ -1,5 +1,4 @@
 import { DatabaseSync } from 'node:sqlite';
-import { LIMITS } from './config.js';
 
 // Хранилище портала. Персональных данных нет: участник — это случайный код, устройство —
 // платформа из списка и номер. Токены — только хэши, ключи VPN — зашифрованы.
@@ -28,24 +27,6 @@ const SCHEMA = `
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS access_tokens_member ON access_tokens(member_id);
-  CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    link_hash TEXT REFERENCES access_tokens(token_hash) ON DELETE CASCADE,
-    via TEXT NOT NULL CHECK (via IN ('browser', 'tg')),
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    admin_confirmed_at INTEGER
-  );
-  CREATE INDEX IF NOT EXISTS sessions_member ON sessions(member_id, via);
-  CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
-  CREATE TABLE IF NOT EXISTS admin_confirmations (
-    scope TEXT PRIMARY KEY,
-    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    code_hash TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0
-  );
   CREATE TABLE IF NOT EXISTS devices (
     id INTEGER PRIMARY KEY,
     member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -81,19 +62,6 @@ const SCHEMA = `
     paid_at INTEGER
   );
   CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
-  CREATE TABLE IF NOT EXISTS refund_operations (
-    id TEXT PRIMARY KEY NOT NULL,
-    order_id INTEGER NOT NULL REFERENCES orders(id),
-    payment_id TEXT NOT NULL,
-    provider_id TEXT UNIQUE,
-    amount INTEGER NOT NULL CHECK (amount > 0),
-    forgive INTEGER NOT NULL CHECK (forgive IN (0, 1)),
-    status TEXT NOT NULL CHECK (status IN ('creating', 'pending', 'succeeded', 'canceled', 'review')),
-    created_at INTEGER NOT NULL,
-    reason TEXT
-  );
-  CREATE UNIQUE INDEX IF NOT EXISTS active_refund_order ON refund_operations(order_id)
-    WHERE status IN ('creating', 'pending', 'review');
   CREATE TABLE IF NOT EXISTS trials (
     chat_hash TEXT PRIMARY KEY,
     at INTEGER NOT NULL
@@ -132,21 +100,6 @@ const SCHEMA = `
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS slots_member ON slots(member_id);
-  CREATE TABLE IF NOT EXISTS slot_terms (
-    id INTEGER PRIMARY KEY,
-    slot_id INTEGER NOT NULL REFERENCES slots(id) ON DELETE CASCADE,
-    order_id INTEGER REFERENCES orders(id),
-    starts_at INTEGER NOT NULL,
-    ends_at INTEGER NOT NULL CHECK (ends_at >= starts_at),
-    granted_ms INTEGER NOT NULL CHECK (granted_ms >= ends_at - starts_at),
-    untracked INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (slot_id, order_id)
-  );
-  CREATE INDEX IF NOT EXISTS slot_terms_order ON slot_terms(order_id) WHERE order_id IS NOT NULL;
-  CREATE TABLE IF NOT EXISTS vpn_changes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    started_at INTEGER NOT NULL
-  );
 `;
 
 // Места покупателя (slots): у каждого оплаченного устройства свой срок. Ключ занимает место;
@@ -186,14 +139,11 @@ const ADDED_COLUMNS = [
   ['orders', 'payment_id', 'TEXT'],
   ['orders', 'payment_url', 'TEXT'],
   ['orders', 'payment_open', 'INTEGER NOT NULL DEFAULT 0'],
-  ['orders', 'payment_key', 'TEXT'],
-  ['orders', 'payment_request', 'TEXT'],
-  ['orders', 'payment_review', 'TEXT'],
   // возвраты по заказу: сколько рублей уже вернули, когда, номер последнего возврата ЮKassa
   ['orders', 'refunded', 'INTEGER NOT NULL DEFAULT 0'],
   ['orders', 'refunded_at', 'INTEGER'],
   ['orders', 'refund_id', 'TEXT'],
-  // прежний счётчик попыток, оставлен для совместимости с существующими базами
+  // попытка возврата для ключа идемпотентности: после отказа ЮKassa — следующая
   ['orders', 'refund_attempt', 'INTEGER NOT NULL DEFAULT 0'],
   // трафик ключа (traffic.js): последнее показание счётчика сервера VPN (приём + передача, байт),
   // за какой период накоплено (30 дней; название — дата начала, ГГГГ-ММ-ДД) и сколько за него
@@ -211,12 +161,8 @@ const ADDED_COLUMNS = [
   ['members', 'traffic_exempt', 'TEXT'],
   // откуда вход: NULL — личная ссылка (браузер), tg — мини-приложение Telegram (miniApp.js)
   ['access_tokens', 'via', 'TEXT'],
-  ['access_tokens', 'expires_at', 'INTEGER'],
-  ['access_tokens', 'shortcut_hash', 'TEXT'],
   // заказ-продление: какие места продлить (номера мест через запятую); NULL — новые места
   ['orders', 'renew', 'TEXT'],
-  ['orders', 'term_slots_recorded', 'INTEGER NOT NULL DEFAULT 0'],
-  ['orders', 'access_review', 'TEXT'],
   // реферальная программа (shop.js): код ссылки приглашения участника; скидка в заказе — процент,
   // цена без скидки, чья скидка (referrer — пригласившему, invitee — приглашённому) и какая из rewards
   ['members', 'ref_code', 'TEXT'],
@@ -238,12 +184,6 @@ function openDatabase(path) {
     if (!exists) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
   if (!hadSlots) transaction(db, () => migrateToSlots(db, Date.now()));
-  db.prepare(`UPDATE access_tokens SET expires_at = ? + CASE
-      WHEN via = 'tg' THEN 0
-      WHEN member_id IN (SELECT id FROM members WHERE role = 'admin') THEN ?
-      ELSE ? END
-    WHERE expires_at IS NULL`).run(Date.now(), LIMITS.legacyAdminLinkTtl, LIMITS.personalLinkTtl);
-  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS access_tokens_shortcut ON access_tokens(shortcut_hash) WHERE shortcut_hash IS NOT NULL');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS members_chat ON members(telegram_chat) WHERE telegram_chat IS NOT NULL');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS members_ref ON members(ref_code) WHERE ref_code IS NOT NULL');
   db.exec('CREATE INDEX IF NOT EXISTS orders_reward ON orders(reward_id) WHERE reward_id IS NOT NULL');

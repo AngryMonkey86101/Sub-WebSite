@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig, ConfigError, MINUTE, HOUR } from '../src/config.js';
 import { createDispatcher } from '../src/app.js';
-import { createBackups, tarNames, sshReason } from '../src/backups.js';
+import { tarNames, sshReason } from '../src/backups.js';
 import { run as realRun } from '../src/run.js';
 import { main } from '../src/cli.js';
 import { createTar } from '../../server/src/tar.js';
@@ -54,25 +54,9 @@ test('диспетчер: tar и причины ошибок ssh', () => {
   assert.match(reason('@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@'), /сменился ключ сервера SSH[\s\S]*trust-host/);
   assert.match(reason('deploy@h: Permission denied (publickey).'), /не принял ключ диспетчера/);
   assert.match(reason('ssh: connect to host h port 22: Connection timed out'), /нет связи с сервером по SSH/);
-  assert.match(reason('ssh: connect to host h port 22: Operation timed out'), /нет связи с сервером по SSH/);
   assert.match(reason('ssh: Could not resolve hostname h'), /имя h\.duckdns\.org не находится/);
   assert.match(reason('', { timedOut: true }), /не ответил/);
   assert.match(reason('', { missing: true }), /нет ssh/);
-});
-
-test('заморозка: Operation timed out на подключении означает, что команда не запущена', async () => {
-  const config = loadConfig(baseEnv({ DATA_DIR: join(dir, 'freeze-timeout') }));
-  let reply;
-  const { freeze } = createBackups({ config, keys: { sshFile: '/fixture' }, run: async () => reply });
-  reply = {
-    code: 255, stdout: Buffer.alloc(0),
-    stderr: 'ssh: connect to host m2pr7x.duckdns.org port 22: Operation timed out'
-  };
-  await assert.rejects(freeze(), (err) => err.beforeCommand === true);
-  reply = { ...reply, stderr: 'channel 0: open failed: connect failed: Operation timed out' };
-  await assert.rejects(freeze({ proxy: 'fixture' }), (err) => err.beforeCommand === true);
-  reply = { ...reply, stdout: Buffer.from('данные команды') };
-  await assert.rejects(freeze({ proxy: 'fixture' }), (err) => err.beforeCommand !== true);
 });
 
 // Поддельный мир: сайты РФ, портал, DNS, Telegram, ssh с бэкапом

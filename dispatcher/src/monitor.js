@@ -1,5 +1,4 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { get as httpsGet } from 'node:https';
 
 // Доступность сервера VPN из РФ (docs/PLAN.md, раздел 15, этап 3): сообщения; долгую
 // недоступность разбирает аварийный переезд (emergency.js).
@@ -28,7 +27,7 @@ function minutes(ms) {
   return m < 120 ? `${m} мин` : `${Math.floor(m / 60)} ч ${m % 60} мин`;
 }
 
-function createMonitor({ config, state, notify, fetch = globalThis.fetch, lookup = (host) => dnsLookup(host, { family: 4 }), get = httpsGet, now = () => Date.now(), log = console }) {
+function createMonitor({ config, state, notify, fetch = globalThis.fetch, lookup = (host) => dnsLookup(host, { family: 4 }), now = () => Date.now(), log = console }) {
   // Свой интернет: хватит одного ответившего сайта (любой HTTP-ответ — связь есть)
   async function selfOnline() {
     for (const url of config.references) {
@@ -42,27 +41,7 @@ function createMonitor({ config, state, notify, fetch = globalThis.fetch, lookup
     return false;
   }
 
-  async function checkTarget(ip) {
-    const host = config.portalHost;
-    const res = await new Promise((resolve, reject) => {
-      const req = get({
-        hostname: ip, servername: host, headers: { Host: host },
-        path: '/healthz?from=dispatcher', agent: false, signal: AbortSignal.timeout(TIMEOUT)
-      }, resolve);
-      req.once('error', reject);
-    });
-    let bytes = 0;
-    const chunks = [];
-    for await (const chunk of res) {
-      bytes += chunk.length;
-      if (bytes > 4096) return { ok: false, ip, reason: 'слишком большой ответ healthz' };
-      chunks.push(chunk);
-    }
-    const ok = res.statusCode === 200 && JSON.parse(Buffer.concat(chunks).toString('utf8'))?.ok === true;
-    return ok ? { ok, ip } : { ok, ip, reason: `портал ответил ${res.statusCode}` };
-  }
-
-  async function probeServer(expectedIp = null) {
+  async function probeServer() {
     let ip = null;
     try {
       ip = (await lookup(config.portalHost)).address;
@@ -70,10 +49,6 @@ function createMonitor({ config, state, notify, fetch = globalThis.fetch, lookup
       return { ok: false, ip, reason: `имя ${config.portalHost} ${describeError(err)}` };
     }
     try {
-      if (expectedIp) {
-        if (ip !== expectedIp) return { ok: false, ip, reason: 'имя портала ведёт к другому VPS' };
-        return await checkTarget(expectedIp);
-      }
       const res = await fetch(`https://${config.portalHost}/healthz?from=dispatcher`, { redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT) });
       const body = await res.json().catch(() => null);
       if (res.status === 200 && body?.ok === true) return { ok: true, ip };

@@ -2,8 +2,6 @@ import { transaction } from './db.js';
 import { sha256, newToken, newMemberCode, encryptSecret, decryptSecret } from './crypto.js';
 import { hostOfKey, isIpAddress, clientOfKey, withName } from './vpnKey.js';
 import { wgAllowed, setPeerAllowed } from './amnezia.js';
-import { vpnChanges } from './vpnSnapshot.js';
-import { createSessions } from './sessions.js';
 import { LIMITS, PROTOCOLS, PLATFORMS, BRAND } from './config.js';
 
 // Логика портала без HTTP: её используют и сайт, и команды CLI.
@@ -21,8 +19,6 @@ class PortalError extends Error {
 const UNAVAILABLE = 'Сервер VPN сейчас не отвечает. Попробуйте через несколько минут.';
 
 function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
-  const changes = vpnChanges(db);
-  const sessions = createSessions({ db, config, now });
   const q = {
     memberById: db.prepare('SELECT * FROM members WHERE id = ?'),
     memberByCode: db.prepare('SELECT * FROM members WHERE code = ?'),
@@ -40,6 +36,12 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
     deleteInvitesOf: db.prepare('DELETE FROM invites WHERE member_id = ?'),
     deleteExpiredInvites: db.prepare('DELETE FROM invites WHERE expires_at <= ?'),
 
+    insertToken: db.prepare('INSERT INTO access_tokens (token_hash, member_id, created_at) VALUES (?, ?, ?)'),
+    insertTokenVia: db.prepare('INSERT INTO access_tokens (token_hash, member_id, created_at, via) VALUES (?, ?, ?, ?)'),
+    deleteTokensVia: db.prepare('DELETE FROM access_tokens WHERE member_id = ? AND via = ?'),
+    tokenByHash: db.prepare('SELECT * FROM access_tokens WHERE token_hash = ?'),
+    countTokensOf: db.prepare('SELECT COUNT(*) AS n FROM access_tokens WHERE member_id = ?'),
+    deleteTokensOf: db.prepare('DELETE FROM access_tokens WHERE member_id = ?'),
 
     deviceById: db.prepare('SELECT * FROM devices WHERE id = ?'),
     // у ключа покупателя — его место: slot_until — до когда оплачен (у семьи и админа NULL)
@@ -117,7 +119,7 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
     return transaction(db, () => {
       const member = requireMember(memberId);
       q.deleteInvitesOf.run(member.id);
-      sessions.clear(member.id);
+      q.deleteTokensOf.run(member.id);
       log('relink', member.code);
       return { member, inviteToken: issueInvite(member.id) };
     });
@@ -137,19 +139,27 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
         throw new PortalError(410, 'Приглашение недействительно или истекло. Попросите новое.');
       }
       q.deleteInvitesOf.run(invite.member_id);
+      q.deleteTokensOf.run(invite.member_id);
       const member = q.memberById.get(invite.member_id);
       if (member.status === 'invited') q.setMemberStatus.run('active', member.id);
-      sessions.clear(member.id);
-      const { linkToken, linkHash, expiresAt: linkExpiresAt } = sessions.createLink(member);
-      const session = sessions.create(member, { linkHash, adminConfirmedAt: member.role === 'admin' ? now() : null });
+      const accessToken = newToken();
+      q.insertToken.run(sha256(accessToken), member.id, now());
       log('invite_activated', member.code);
-      return { member: q.memberById.get(member.id), ...session, linkToken, linkExpiresAt };
+      return { member: q.memberById.get(member.id), accessToken };
     });
     notify(`🔑 ${result.member.code}: приглашение открыто`);
     return result;
   }
 
   const memberByCode = (code) => (typeof code === 'string' ? q.memberByCode.get(code.trim().toUpperCase()) ?? null : null);
+
+  function memberByToken(token) {
+    if (typeof token !== 'string' || !token || token.length > 100) return null;
+    const row = q.tokenByHash.get(sha256(token));
+    const member = row ? q.memberById.get(row.member_id) : null;
+    // sessionVia: 'tg' — вход из мини-приложения Telegram, null — по личной ссылке
+    return member ? { ...member, sessionVia: row.via ?? null } : null;
+  }
 
   // Вход из мини-приложения Telegram: чат уже проверен по подписи (miniApp.js). Покупатель
   // получает свой вход «tg» рядом с личной ссылкой: ссылка в браузере продолжает работать,
@@ -163,27 +173,22 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
         q.setMemberStatus.run('active', member.id);
         log('invite_activated', member.code, 'мини-приложение Telegram');
       }
-      sessions.revokeTelegram(member.id);
-      return { member: q.memberById.get(member.id), ...sessions.create(member, { via: 'tg' }) };
+      q.deleteTokensVia.run(member.id, 'tg');
+      const accessToken = newToken();
+      q.insertTokenVia.run(sha256(accessToken), member.id, now(), 'tg');
+      return { member: q.memberById.get(member.id), accessToken };
     });
   }
 
   // Новая личная ссылка по просьбе самого участника (старую кто-то мог увидеть)
-  function rotatePersonalLink(token) {
+  function rotateAccessToken(memberId) {
     return transaction(db, () => {
-      const member = sessions.find(token);
-      if (!member) throw new PortalError(401, 'Сессия истекла. Войдите по личной ссылке.');
-      q.deleteInvitesOf.run(member.id);
-      sessions.clear(member.id);
-      const { linkToken, linkHash, expiresAt: linkExpiresAt } = sessions.createLink(member);
-      const session = sessions.create(member, {
-        via: member.sessionVia,
-        linkHash: member.sessionVia === 'browser' ? linkHash : null,
-        adminConfirmedAt: member.adminConfirmedAt,
-        expiresAt: member.sessionExpiresAt
-      });
+      const member = requireMember(memberId);
+      q.deleteTokensOf.run(member.id);
+      const accessToken = newToken();
+      q.insertToken.run(sha256(accessToken), member.id, now());
       log('link_rotated', member.code);
-      return { ...session, linkToken, linkExpiresAt };
+      return accessToken;
     });
   }
 
@@ -379,16 +384,12 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
   // reason — почему пауза: admin, expired (конец срока), traffic (лимит трафика; trafficPeriod —
   // за какой период). quiet — без сообщения админу (массовые операции и лимит трафика пишут сами).
   // repair: false — не проверять ключи после возобновления (массовое включение проверит один раз).
-  async function setPaused(memberId, paused, { reason = 'admin', trafficPeriod = null, quiet = false, repair = true, expectedPauseReason = null } = {}) {
+  async function setPaused(memberId, paused, { reason = 'admin', trafficPeriod = null, quiet = false, repair = true } = {}) {
     const member = requireMember(memberId);
     requireRegular(member);
     if (!paused && member.status !== 'paused') throw new PortalError(400, 'Участник не на паузе');
     const status = paused ? 'disabled' : 'active';
-    const changed = await serial(async () => {
-      if (!paused && expectedPauseReason !== null) {
-        const current = requireMember(memberId);
-        if (current.status !== 'paused' || current.pause_reason !== expectedPauseReason) return false;
-      }
+    await serial(async () => {
       // занятые адреса — устройство остаётся выключенным, проверка ключей ниже скажет админу
       const busy = paused ? new Set() : await busyOnResume(member);
       for (const device of q.devicesOf.all(member.id)) {
@@ -401,9 +402,7 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
         }
       }
       q.setPauseState.run(paused ? 'paused' : 'active', paused ? reason : null, paused && reason === 'traffic' ? trafficPeriod : null, member.id);
-      return true;
     });
-    if (!changed) return;
     log(paused ? 'member_paused' : 'member_resumed', member.code, paused && reason !== 'admin' ? reason : null);
     if (!quiet) notify(paused ? `⏸ ${member.code}: доступ приостановлен` : `▶️ ${member.code}: доступ возобновлён`);
     if (paused || !repair) return;
@@ -601,7 +600,7 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
         devices: q.devicesOf.all(member.id),
         // у покупателя срок свой у каждого места (ключа)
         slots: member.role === 'client' ? q.slotsOf.all(member.id) : null,
-        hasAccess: sessions.hasAccess(member.id),
+        hasAccess: q.countTokensOf.get(member.id).n > 0,
         inviteExpiresAt: inviteExpiresAt > time ? inviteExpiresAt : null
       };
     });
@@ -640,7 +639,10 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
 
   // Периодическая уборка: истёкшие приглашения и брошенные ключи. Брошенный — процесс упал
   // посреди создания ключа; если клиент успел появиться на сервере, он удаляется по имени.
-  const cleanPending = changes.track(async (stale) => {
+  async function sweep() {
+    q.deleteExpiredInvites.run(now());
+    const stale = q.stalePending.all(now() - LIMITS.pendingTtl);
+    if (!stale.length) return 0;
     const clients = await amnezia.listClients();
     for (const device of stale) {
       const member = q.memberById.get(device.member_id);
@@ -652,48 +654,32 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
       log('pending_cleaned', member.code, String(device.number));
     }
     return stale.length;
-  });
-
-  async function sweep() {
-    q.deleteExpiredInvites.run(now());
-    sessions.sweep();
-    const stale = q.stalePending.all(now() - LIMITS.pendingTtl);
-    return stale.length ? cleanPending(stale) : 0;
   }
-
-  const repair = changes.track(repairKeys);
 
   return {
     createMember,
     relinkMember,
     peekInvite,
     activateInvite,
-    memberByToken: sessions.find,
-    browserLogin: sessions.browserLogin,
-    shortcut: sessions.shortcut,
-    shortcutLinkExists: sessions.shortcutLinkExists,
-    revokeSession: sessions.revoke,
-    issueAdminCode: sessions.issueCode,
-    issueAdminRecoveryCode: sessions.issueRecoveryCode,
-    confirmAdmin: sessions.confirm,
+    memberByToken,
     telegramLogin,
     memberByCode,
     memberByChat,
     memberById: (id) => q.memberById.get(id) ?? null,
-    rotatePersonalLink,
+    rotateAccessToken,
     devicesOf,
-    addDevice: changes.track(addDevice),
+    addDevice,
     deviceOf,
     deviceKey,
-    revokeDevice: changes.track(revokeDevice),
-    setPaused: changes.track(setPaused),
-    setDeviceEnabled: changes.track(setDeviceEnabled),
-    dropDevice: changes.track(dropDevice),
+    revokeDevice,
+    setPaused,
+    setDeviceEnabled,
+    dropDevice,
     slotsOf,
-    pauseAll: changes.track(pauseAll),
-    resumeAll: changes.track(resumeAll),
-    repairKeys: (options) => options?.apply === false ? repairKeys(options) : repair(options),
-    deleteMember: changes.track(deleteMember),
+    pauseAll,
+    resumeAll,
+    repairKeys,
+    deleteMember,
     setDeviceLimit,
     listMembers,
     serverKeys,
@@ -701,7 +687,6 @@ function createPortal({ db, config, amnezia, notify, now = () => Date.now() }) {
     recentEvents,
     qrCodes,
     sweep,
-    waitForVpnChanges: changes.idle,
     clientName
   };
 }

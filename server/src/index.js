@@ -108,8 +108,7 @@ const shutdown = async () => {
   clearInterval(trafficTimer);
   reboot.stop();
   await Promise.all([telegram.stop(), watchdog.stop()]);
-  server.close(async () => {
-    await portal.waitForVpnChanges();
+  server.close(() => {
     db.close();
     process.exit(0);
   });

@@ -52,8 +52,6 @@ function createTelegram({ settings, db, fetch = globalThis.fetch, now = () => Da
       configured: false,
       notify: async (text, { html = false } = {}) => log.log('Уведомление:', html ? toPlain(text) : text),
       relay: off,
-      adminCodeAvailable: () => false,
-      sendAdminCode: off,
       info: () => ({ configured: false }),
       chatId: () => null,
       createLink: off,
@@ -180,17 +178,6 @@ function createTelegram({ settings, db, fetch = globalThis.fetch, now = () => Da
     const chat = chatId();
     if (!chat) throw new TelegramError('чат админа не подключён (админка → «Telegram»)', 'no-chat');
     await send(chat, text);
-  }
-
-  const privateAdminChat = () => {
-    const chat = chatId();
-    return /^[1-9]\d{0,15}$/.test(chat ?? '') ? chat : null;
-  };
-
-  async function sendAdminCode(memberCode, code) {
-    const chat = privateAdminChat();
-    if (!chat) throw new PortalError(409, 'Личный чат администратора в Telegram не подключён');
-    await send(chat, `Код подтверждения для кабинета ${memberCode}: ${code}\nДействует 5 минут. Введите его только на странице кабинета.`);
   }
 
   // html: true — текст размечен (tgHtml.js)
@@ -424,8 +411,6 @@ function createTelegram({ settings, db, fetch = globalThis.fetch, now = () => Da
     configured: true,
     notify,
     relay,
-    adminCodeAvailable: () => Boolean(privateAdminChat()),
-    sendAdminCode,
     info,
     chatId,
     createLink,

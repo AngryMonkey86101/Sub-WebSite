@@ -84,7 +84,6 @@ function fakeZomro({ activateAfter = 2, deleteFails = false, balance = '4.1502 E
 
 const settings = { user: USER, password: PASSWORD, pricelist: '7920', datacenter: '17', os: '2140c514-fa2b-4b38-90e4-f9ff394245d1' };
 const noWait = async () => {};
-const hostTrust = { verified: () => ({ file: 'verified-host', publicKey: 'fixture' }) };
 
 test('Zomro: настройки диспетчера — тариф, дата-центр и образ по умолчанию', () => {
   const config = loadConfig({ PORTAL_HOST: 'm2pr7x.duckdns.org', ZOMRO_USER: USER, ZOMRO_PASSWORD: PASSWORD });
@@ -165,7 +164,7 @@ test('zomro-test: заказ → IP → вход по паролю → удал�
   let tcpTries = 0;
   const lines = [];
   const notes = [];
-  const r = await zomroTest({ hostTrust, cloud, run, notify: async (t) => notes.push(t), out: (l) => lines.push(l), now, wait, tcp: async () => ++tcpTries >= 3 });
+  const r = await zomroTest({ cloud, run, notify: async (t) => notes.push(t), out: (l) => lines.push(l), now, wait, tcp: async () => ++tcpTries >= 3 });
   assert.equal(r.ok, true, lines.join('\n'));
   const text = lines.join('\n');
   assert.match(text, /Баланс: 4\.1502 EUR\n✓ Заказ отправлен: family-vpn-20261113-0100\. Жду сборку до 90 мин\n✓ Сервер активен: id \d+, IP 203\.0\.113\.\d+[\s\S]*✓ Порт SSH открыт[\s\S]*✓ Вход root по паролю: Linux 6\.8\.0, Ubuntu 24\.04 LTS[\s\S]*✓ Сервер удалён/);
@@ -185,37 +184,20 @@ test('zomro-test: сбой входа — сервер всё равно уда�
 
   const z = fakeZomro();
   const cloud = createCloud({ settings, fetch: z.fetch, now: () => clock, wait });
-  await assert.rejects(zomroTest({ hostTrust, cloud, run: failingRun, notify: async () => {}, out: () => {}, now: () => clock, wait, tcp: async () => true }), /вход root по паролю не удался: Permission denied/);
+  await assert.rejects(zomroTest({ cloud, run: failingRun, notify: async () => {}, out: () => {}, now: () => clock, wait, tcp: async () => true }), /вход root по паролю не удался: Permission denied/);
   assert.equal(z.servers.some((s) => s.servername.startsWith(PREFIX)), false, 'после ошибки сервер удалён');
 
   const stuck = fakeZomro({ deleteFails: true });
   const notes = [];
   const cloud2 = createCloud({ settings, fetch: stuck.fetch, now: () => clock, wait });
-  await assert.rejects(zomroTest({ hostTrust, cloud: cloud2, run: failingRun, notify: async (t) => notes.push(t), out: () => {}, now: () => clock, wait, tcp: async () => true }), /Удаление недоступно/);
+  await assert.rejects(zomroTest({ cloud: cloud2, run: failingRun, notify: async (t) => notes.push(t), out: () => {}, now: () => clock, wait, tcp: async () => true }), /Удаление недоступно/);
   assert.match(notes[0], /⚠️ Пробный сервер family-vpn-\S+ \(id \d+\) не удалился: Zomro: Удаление недоступно\. Удалите его в кабинете Zomro/);
 
   // мало денег — ничего не заказывается
   const poor = fakeZomro({ balance: '0.10 EUR' });
   const cloud3 = createCloud({ settings, fetch: poor.fetch, now: () => clock, wait });
-  await assert.rejects(zomroTest({ hostTrust, cloud: cloud3, run: failingRun, notify: async () => {}, out: () => {}, now: () => clock, wait }), /пополните/);
+  await assert.rejects(zomroTest({ cloud: cloud3, run: failingRun, notify: async () => {}, out: () => {}, now: () => clock, wait }), /пополните/);
   assert.equal(poor.orders.length, 0);
-});
-
-test('пробный заказ: без ключа из консоли входа по SSH нет', async () => {
-  const z = fakeZomro();
-  let clock = Date.UTC(2026, 10, 28);
-  const now = () => clock;
-  const wait = async (ms) => { clock += ms; };
-  const cloud = createCloud({ settings, fetch: z.fetch, now, wait });
-  const requests = [];
-  await assert.rejects(zomroTest({
-    cloud, now, wait, tcp: async () => true, sshTimeoutMs: 15000, out: () => {}, notify: async () => {},
-    hostTrust: { verified: () => null, request: (server) => requests.push(server.id), instruction: () => 'подтвердите ключ' },
-    run: () => assert.fail('SSH запущен до подтверждения ключа')
-  }), /ключ SSH пробного VPS не подтверждён/);
-  assert.equal(z.orders.length, 1);
-  assert.equal(requests.length, 1);
-  assert.deepEqual(z.deleted, requests);
 });
 
 test('Zomro собирает долго: ждём до предела, пишем о ходе сборки', async () => {
@@ -239,50 +221,6 @@ test('Zomro собирает долго: ждём до предела, пише�
   assert.ok(clock - started >= 60 * 60000);
 });
 
-test('Zomro: сбой DNS во время сборки переживает несколько опросов того же заказа', async () => {
-  const z = fakeZomro();
-  const reports = [];
-  let clock = Date.UTC(2026, 10, 28, 5);
-  let failures = 6;
-  const cloud = createCloud({
-    settings,
-    fetch: async (url, init) => {
-      if (init.body.get('func') === 'instances' && failures > 0) {
-        failures -= 1;
-        throw new TypeError('fetch failed', { cause: { code: 'EAI_AGAIN' } });
-      }
-      return z.fetch(url, init);
-    },
-    now: () => clock,
-    wait: async (ms) => { clock += ms; }
-  });
-  const ordered = await cloud.order();
-  const server = await cloud.waitFor(ordered.name, { reportMs: 15000, progress: (report) => reports.push(report) });
-  assert.equal(server.name, ordered.name);
-  assert.equal(server.status, 'active');
-  assert.equal(z.orders.length, 1);
-  assert.ok(reports.some(({ status }) => /EAI_AGAIN/.test(status)));
-});
-
-test('Zomro: постоянный сбой DNS останавливает ожидание по сроку или отмене', async () => {
-  let clock = 0;
-  const cloud = createCloud({
-    settings,
-    fetch: async () => { throw new TypeError('fetch failed', { cause: { code: 'EAI_AGAIN' } }); },
-    now: () => clock,
-    wait: async (ms) => { clock += ms; }
-  });
-  const name = 'family-vpn-20261128-0500';
-  await assert.rejects(cloud.waitFor(name, { timeoutMs: 60000 }), { code: 'EAI_AGAIN', message: /подтвердить готовность сервера .* за 1 мин/ });
-  assert.ok(clock >= 60000 && clock < 75000);
-
-  const cancelled = new Error('ожидание отменено');
-  let checks = 0;
-  await assert.rejects(cloud.waitFor(name, {
-    shouldStop: () => { if (++checks === 2) throw cancelled; }
-  }), (err) => err === cancelled);
-});
-
 test('брошенный заказ: тест не дождался сервера — служба удаляет его, когда он появится', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dispatcher-orders-'));
   try {
@@ -296,7 +234,7 @@ test('брошенный заказ: тест не дождался сервер
     const notes = [];
     const notify = async (t) => notes.push(t);
     await assert.rejects(
-      zomroTest({ hostTrust, cloud, run: async () => ({ code: 0, stdout: Buffer.alloc(0), stderr: '' }), notify, orders, out: (l) => lines.push(l), now, wait, tcp: async () => true, buildTimeoutMs: 30 * 60000, sshTimeoutMs: 10 * 60000 }),
+      zomroTest({ cloud, run: async () => ({ code: 0, stdout: Buffer.alloc(0), stderr: '' }), notify, orders, out: (l) => lines.push(l), now, wait, tcp: async () => true, buildTimeoutMs: 30 * 60000, sshTimeoutMs: 10 * 60000 }),
       /не появился в списке за 30 мин/
     );
     assert.match(lines.join('\n'), /так и не появился в списке\. Если Zomro соберёт его позже, диспетчер удалит его сам/);
@@ -328,7 +266,7 @@ test('брошенный заказ: тест не дождался сервер
     // успешный тест сам вычёркивает свой заказ
     const ok = fakeZomro();
     const cloudOk = createCloud({ settings, fetch: ok.fetch, now, wait });
-    await zomroTest({ hostTrust, cloud: cloudOk, run: async () => ({ code: 0, stdout: Buffer.from('Linux\n'), stderr: '' }), notify, orders, out: () => {}, now, wait, tcp: async () => true });
+    await zomroTest({ cloud: cloudOk, run: async () => ({ code: 0, stdout: Buffer.from('Linux\n'), stderr: '' }), notify, orders, out: () => {}, now, wait, tcp: async () => true });
     assert.deepEqual(orders.list(), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -346,7 +284,7 @@ test('сервер не собрался вовремя: Zomro не даёт у�
   const lines = [];
   const notes = [];
   await assert.rejects(
-    zomroTest({ hostTrust, cloud, run: async () => ({ code: 0, stdout: Buffer.alloc(0), stderr: '' }), notify: async (t) => notes.push(t), out: (l) => lines.push(l), now, wait, tcp: async () => true, buildTimeoutMs: 10 * 60000 }),
+    zomroTest({ cloud, run: async () => ({ code: 0, stdout: Buffer.alloc(0), stderr: '' }), notify: async (t) => notes.push(t), out: (l) => lines.push(l), now, wait, tcp: async () => true, buildTimeoutMs: 10 * 60000 }),
     /не стал активным за 10 мин/
   );
   const text = lines.join('\n');
@@ -363,7 +301,7 @@ test('сервер не собрался вовремя: Zomro не даёт у�
     const cloud2 = createCloud({ settings, fetch: stuck.fetch, now, wait });
     const orders = createOrders(dir, { now });
     await assert.rejects(
-      zomroTest({ hostTrust, cloud: cloud2, run: async () => ({ code: 0, stdout: Buffer.alloc(0), stderr: '' }), notify: async (t) => notes.push(t), orders, out: () => {}, now, wait, tcp: async () => true, buildTimeoutMs: 10 * 60000 }),
+      zomroTest({ cloud: cloud2, run: async () => ({ code: 0, stdout: Buffer.alloc(0), stderr: '' }), notify: async (t) => notes.push(t), orders, out: () => {}, now, wait, tcp: async () => true, buildTimeoutMs: 10 * 60000 }),
       /Услуга не активна/
     );
     assert.match(notes.at(-1), /всё ещё собирается, Zomro не даёт его удалить\. Диспетчер удалит его сам/);

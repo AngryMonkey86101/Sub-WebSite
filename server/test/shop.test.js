@@ -239,7 +239,7 @@ test('продажи: заказ кнопками бота, оплата вру�
   assert.ok(buttons(relinked).find((b) => b.url).url.startsWith(`${PUBLIC_URL}/i/`));
   assert.equal(portal.memberByToken(portal.activateInvite(buttons(relinked).find((b) => b.url).url.split('/i/')[1]).accessToken).code, client.code);
 
-  assert.match(await admin.run('/shop', []), /Продажа открыта\nМеста: занято 2 из 100, в резерве 0, свободно 98\nПокупателей: 1, ждут оплаты: 0\nЗа 30 дней: 4 оплат на 1 900 ₽/);
+  assert.match(await admin.run('/shop', []), /Продажа открыта\nМеста: занято 2 из 100, свободно 98\nПокупателей: 1, ждут оплаты: 0\nЗа 30 дней: 4 оплат на 1 900 ₽/);
   assert.match(await admin.run('/members', []), new RegExp(`${client.code} · покупатель: №1 до 07\\.02\\.2027 00:00 МСК · №2 до 17\\.03\\.2027 00:00 МСК · устройств 2/2`), 'у каждого ключа свой срок');
   assert.ok(now() > 0);
   db.close();
@@ -286,12 +286,12 @@ test('продажи: места на сервере — проданные ус
 
   const first = await tap('801', 'order:1m:2:500');
   await shop.grantOrder(Number(first.text.match(/№(\d+)/)[1]));
-  assert.deepEqual(shop.seats(), { total: 3, used: 2, reserved: 0, free: 1 });
+  assert.deepEqual(shop.seats(), { total: 3, used: 2, free: 1 });
   assert.match((await tap('802', 'order:1m:2:500')).text, /Свободных мест на сервере сейчас нет/);
   assert.match((await tap('802', 'trial')).text, /Свободных мест/);
   const third = await tap('802', 'order:1m:1:300');
   await shop.grantOrder(Number(third.text.match(/№(\d+)/)[1]));
-  assert.deepEqual(shop.seats(), { total: 3, used: 3, reserved: 0, free: 0 });
+  assert.deepEqual(shop.seats(), { total: 3, used: 3, free: 0 });
   // продление действующих мест новых мест не требует, а ещё одно устройство — требует
   assert.match((await tap('801', 'rorder:all:1m:500')).text, /Заказ №/);
   assert.match((await tap('801', 'order:1m:1:300')).text, /Свободных мест на сервере сейчас нет/);
@@ -299,44 +299,6 @@ test('продажи: места на сервере — проданные ус
   advance(32 * DAY);
   await shop.sweep();
   assert.equal(shop.seats().used, 0);
-  db.close();
-});
-
-test('продажи: ожидающее продление удерживает место после окончания его срока', async (t) => {
-  const { db, shop, prices, configure, advance } = setup();
-  t.after(() => db.close());
-  prices([[1, 'day', 100]]);
-  configure({ seats: '1', trial_devices: '1' });
-  shop.setOpen(true);
-  const first = await shop.createOrder('805', '1d', 1);
-  const paid = await shop.grantOrder(first.order.id);
-  advance(paid.until - first.order.created_at - 60 * 1000);
-  const renewal = await shop.createOrder('805', '1d', 1, { renew: 'all' });
-  assert.equal(shop.seats().reserved, 0);
-  advance(2 * 60 * 1000);
-  assert.deepEqual(shop.seats(), { total: 1, used: 0, reserved: 1, free: 0 });
-  await assert.rejects(shop.startTrial('806'), /Свободных мест/);
-  await shop.grantOrder(renewal.order.id);
-  assert.deepEqual(shop.seats(), { total: 1, used: 1, reserved: 0, free: 0 });
-});
-
-test('продажи: оплаченные и подарочные дни сохраняют административную паузу', async () => {
-  const { db, portal, shop, prices, configure, tap } = setup();
-  prices([[7, 'day', 100, 180, null, null]]);
-  configure();
-  shop.setOpen(true);
-  const orderId = (screen) => Number(screen.text.match(/№(\d+)/)[1]);
-  const chat = '804';
-  const first = await shop.grantOrder(orderId(await tap(chat, 'order:7d:1:100')));
-  const renewal = orderId(await tap(chat, 'rorder:all:7d:100'));
-  await portal.setPaused(first.member.id, true);
-  const paid = await shop.grantOrder(renewal);
-  assert.ok(paid.until > first.until);
-  await shop.gift(first.member.code, 3);
-  const member = portal.memberById(first.member.id);
-  assert.equal(member.status, 'paused');
-  assert.equal(member.pause_reason, 'admin');
-  assert.ok(member.paid_until > paid.until);
   db.close();
 });
 

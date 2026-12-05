@@ -11,20 +11,17 @@ import { createWatchdog, detectPublicIp, describeStatus } from './watchdog.js';
 import { createBackup } from './backup.js';
 import { createPortal, PortalError } from './portal.js';
 import { hostOfKey, isIpAddress } from './vpnKey.js';
-import { vpnChanges } from './vpnSnapshot.js';
 
 // Команды админа. На сервере запускаются внутри контейнера портала:
 //   docker compose exec portal npm run cli -- invite --admin
 const USAGE = `Команды:
   invite [--admin] [--devices N]  новый участник и ссылка-приглашение
   relink КОД                      новое приглашение взамен потерянной ссылки
-  admin-code КОД                  одноразовый код подтверждения администратора на 5 минут
   list                            участники и устройства
   duckdns [--takeover]            сторож IP: проверить записи DuckDNS сейчас; с --takeover —
                                   направить имена на этот сервер (после переезда)
   backup [--stdout]               бэкап сейчас — в Telegram; с --stdout — зашифрованный архив
                                   в стандартный вывод (docker compose exec -T … > файл)
-  backup-caddy --stdout           подписать и зашифровать архив Caddy из стандартного ввода
   restored                        после переноса базы на новый сервер: забыть состояние старого
                                   (используется scripts/restore.sh)
   restore-vpn < amnezia.json      загрузить ключи сервера VPN из бэкапа в amnezia-api
@@ -53,17 +50,11 @@ const SERVER_STATE = [
   'monitor_alert'
 ];
 
-async function readBytes(stream, limit = Infinity) {
+async function readAll(stream) {
   const chunks = [];
-  let size = 0;
-  for await (const chunk of stream) {
-    size += Buffer.byteLength(chunk);
-    if (size > limit) throw new PortalError(400, 'Слишком большой архив Caddy');
-    chunks.push(Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
+  for await (const chunk of stream) chunks.push(chunk);
+  return Buffer.concat(chunks).toString('utf8');
 }
-const readAll = async (stream) => (await readBytes(stream)).toString('utf8');
 
 // amnezia-api только что запущен: ждём, пока ответит
 async function waitForApi(amnezia, { attempts, delayMs }) {
@@ -137,7 +128,6 @@ async function main(argv, {
       keys: { type: 'boolean', default: false },
       takeover: { type: 'boolean', default: false },
       stdout: { type: 'boolean', default: false },
-      bundle: { type: 'string' },
       'dry-run': { type: 'boolean', default: false }
     }
   });
@@ -146,7 +136,6 @@ async function main(argv, {
 
   const config = loadConfig();
   const db = openDatabase(config.dbPath);
-  const changes = vpnChanges(db);
   const amnezia = createAmneziaClient({ baseUrl: config.amneziaApiUrl, apiKey: config.amneziaApiKey });
   // CLI только отправляет уведомления; сообщения боту принимает портал
   const telegram = createTelegram({ settings: config.telegram, db, fetch });
@@ -178,13 +167,6 @@ async function main(argv, {
         out(`Новое приглашение для ${member.code}: ${config.publicUrl}/i/${inviteToken}`);
         return;
       }
-      case 'admin-code': {
-        const member = portal.memberByCode(argument);
-        const code = portal.issueAdminRecoveryCode(member);
-        if (!code) throw new PortalError(404, 'Укажите код участника с ролью администратора');
-        out(`Код подтверждения для ${member.code} (5 минут): ${code}`);
-        return;
-      }
       case 'list': {
         for (const member of portal.listMembers()) {
           const limit = member.role === 'admin' ? '' : `/${member.device_limit}`;
@@ -203,18 +185,13 @@ async function main(argv, {
         for (const line of describeStatus(status)) out(line);
         return;
       }
-      case 'backup':
-      case 'backup-caddy': {
+      case 'backup': {
         const backup = createBackup({ config, db, amnezia, telegram, notify: telegram.notify, encrypt });
         if (values.stdout) {
-          const bundle = values.bundle ?? null;
-          const data = command === 'backup-caddy'
-            ? await backup.createCaddyArchive(await readBytes(stdin, 128 * 1024 * 1024), bundle)
-            : (await backup.createArchive({ bundle })).data;
+          const { data } = await backup.createArchive();
           await new Promise((resolve, reject) => write(data) ? resolve() : process.stdout.once('drain', resolve).once('error', reject));
           return;
         }
-        if (command === 'backup-caddy') throw new PortalError(400, 'Для backup-caddy нужен --stdout');
         const { filename, size } = await backup.run();
         out(`Бэкап отправлен в Telegram: ${filename}, ${Math.max(1, Math.round(size / 1024))} КБ`);
         return;
@@ -222,7 +199,6 @@ async function main(argv, {
       case 'restored': {
         const remove = db.prepare('DELETE FROM settings WHERE key = ?');
         for (const key of SERVER_STATE) remove.run(key);
-        db.exec('DELETE FROM sessions; DELETE FROM admin_confirmations');
         // бэкап — только после restore-vpn, с прежними ключами сервера
         db.prepare("INSERT INTO settings (key, value) VALUES ('backup_last_at', ?)").run(String(Date.now()));
         const members = portal.listMembers();
@@ -230,13 +206,11 @@ async function main(argv, {
         out(`База перенесена: участников ${members.length}, ключей ${devices}. Сторож DuckDNS не тронет записи до команды duckdns --takeover.`);
         return;
       }
-      case 'restore-vpn': {
-        const input = await readAll(stdin);
-        await changes.track(restoreVpn)({ amnezia, input, wait, out });
+      case 'restore-vpn':
+        await restoreVpn({ amnezia, input: await readAll(stdin), wait, out });
         // ключи прежние — первый бэкап с этого сервера придёт в течение 10 минут
         db.prepare("DELETE FROM settings WHERE key = 'backup_last_at'").run();
         return;
-      }
       case 'repair-keys': {
         const r = await portal.repairKeys({ apply: !values['dry-run'] });
         for (const x of r.fixed) out(`${r.applied ? '✓ включён' : 'будет включён'}: ${x.name} — адрес ${x.address}`);
@@ -257,7 +231,7 @@ async function main(argv, {
       case 'check':
         await checkNames({ config, dns, publicIp, out });
         await checkTelegram({ telegram, out });
-        return await (values.keys ? changes.track(check) : check)({ config, amnezia, withKeys: values.keys, out });
+        return await check({ config, amnezia, withKeys: values.keys, out });
       default:
         throw new PortalError(400, `Неизвестная команда ${command}\n\n${USAGE}`);
     }
