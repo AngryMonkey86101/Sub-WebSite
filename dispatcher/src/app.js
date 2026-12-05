@@ -9,7 +9,6 @@ import { createCloud } from './cloud.js';
 import { createAeza } from './aeza.js';
 import { createOrders } from './orders.js';
 import { createMigration } from './migrate.js';
-import { createHostTrust } from './hostTrust.js';
 import { createCancel } from './cancel.js';
 import { createEmergency } from './emergency.js';
 import { createPlannedRotation } from './plannedRotation.js';
@@ -47,24 +46,22 @@ async function createDispatcher({ config, fetch = globalThis.fetch, run = defaul
   const clouds = Object.fromEntries(config.providers.map((name) => [name, make[name]()]));
   const cloud = clouds[config.providers[0]] ?? null;
   const orders = createOrders(config.dataDir, { now });
-  const hostTrust = createHostTrust(config.dataDir, { now });
   const resolve = lookup ?? ((host) => dnsLookup(host, { family: 4 }));
   const cancel = createCancel(config.dataDir, { now });
   // переезд — по запросу: out (вывод хода) у команды свой
-  const migration = (options = {}) => createMigration({ config, keys, state, plannedState, clouds, backups, monitor, orders, notify, run, lookup: resolve, now, cancel, hostTrust, ...options });
+  const migration = (options = {}) => createMigration({ config, keys, state, plannedState, clouds, backups, monitor, orders, notify, run, lookup: resolve, now, cancel, ...options });
   // аварийный переезд — отдельным процессом (как «Переезд сейчас» из меню): служба продолжает
   // проверять сервер, ход переезда — в /data/migrate.log
   const emergency = createEmergency({ config, state, notify, start: startEmergency ?? (({ minutes }) => {
     spawnMigration(config, ['--emergency', String(minutes)]).catch((err) => log.error?.(`Аварийный переезд: ${err.message}`));
   }), now, log });
   const planned = createPlannedRotation({
-    config, state, storage: plannedState, orders, notify, now, log, hostTrust, currentIp: () => monitor.status().ip,
-    start: startPlanned ?? (({ stage, at, operationId }) => spawnMigration(config,
-      stage === 'resume-ssh' ? ['--resume-ssh', operationId] : ['--planned', stage, String(at)]))
+    config, state, storage: plannedState, orders, notify, now, log, currentIp: () => monitor.status().ip,
+    start: startPlanned ?? (({ stage, at }) => spawnMigration(config, ['--planned', stage, String(at)]))
   });
   // баланс Zomro меньше порога — напоминания админу, пока не пополнят (balance.js)
   const balance = createBalanceWatch({ config, state, cloud: clouds.zomro ?? null, notify, now, log });
-  return { config, state, notify, keys, monitor, backups, cloud, clouds, orders, migration, cancel, emergency, planned, balance, run, hostTrust };
+  return { config, state, notify, keys, monitor, backups, cloud, clouds, orders, migration, cancel, emergency, planned, balance, run };
 }
 
 function spawnMigration(config, args) {

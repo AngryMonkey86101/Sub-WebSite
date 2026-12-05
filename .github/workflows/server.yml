@@ -58,9 +58,6 @@ jobs:
   deploy:
     needs: test
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    concurrency:
-      group: portal-vps
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -82,19 +79,10 @@ jobs:
         env:
           SERVER_USER: ${{ secrets.SERVER_USER }}
         run: |
-          set -euo pipefail
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-          rsync -az --delete --exclude .env --exclude data --exclude .version -e "ssh -i ~/.ssh/id_deploy" \
+          rsync -az --delete --exclude .env --exclude data -e "ssh -i ~/.ssh/id_deploy" \
             server/ "$SERVER_USER@$SERVER_HOST:family-vpn/"
           ssh -i ~/.ssh/id_deploy "$SERVER_USER@$SERVER_HOST" \
-            'cd family-vpn && docker compose up -d --build --remove-orphans --wait --wait-timeout 120'
-          curl --fail --silent --show-error --retry 3 --max-time 15 "https://$SERVER_HOST/healthz" | jq -e '.ok == true' >/dev/null
-          ssh -i ~/.ssh/id_deploy "$SERVER_USER@$SERVER_HOST" \
-            "cd family-vpn && printf '%s\n' '$GITHUB_SHA' > .version.tmp && mv .version.tmp .version && docker image prune -f"
-          printf 'Портал развёрнут и проверен, SHA `%s`.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-      - name: Ошибка выкладки
-        if: failure()
-        run: printf 'Выкладка портала не подтверждена, SHA `%s`. Проверьте журнал задания.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+            'cd family-vpn && docker compose up -d --build --remove-orphans && docker image prune -f'
       - name: Выкладка пропущена
         if: env.SERVER_HOST == ''
-        run: echo 'Выкладка портала пропущена. Проверьте настройку SERVER_HOST.' >> "$GITHUB_STEP_SUMMARY"
+        run: echo "Секреты SERVER_* не заданы — выкладка на сервер пропущена"

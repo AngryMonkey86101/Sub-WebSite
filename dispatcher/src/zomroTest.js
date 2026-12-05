@@ -2,7 +2,6 @@ import { createConnection } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { notReady } from './cloud.js';
 import { stopper, CancelledError } from './cancel.js';
-import { sshHostOptions } from './hostTrust.js';
 
 // Пробный заказ у Zomro (команда zomro-test, этап 4): заказать сервер, дождаться IP, войти по
 // паролю root, удалить. Проверяет на живом аккаунте то, что без денег не проверить: подтверждение
@@ -23,8 +22,7 @@ function tcpOpen(host, port, timeoutMs = 5000) {
 }
 
 // orders — учёт заказов (orders.js): если тест прервётся, служба удалит брошенный сервер сама
-async function zomroTest({ cloud, run, notify, hostTrust, orders = null, cancel = null, out = console.log, now = () => Date.now(), wait = sleep, tcp = tcpOpen, buildTimeoutMs = 90 * 60000, sshTimeoutMs = 20 * 60000 }) {
-  if (!hostTrust) throw new Error('Для пробного заказа нужна проверка ключа SSH');
+async function zomroTest({ cloud, run, notify, orders = null, cancel = null, out = console.log, now = () => Date.now(), wait = sleep, tcp = tcpOpen, buildTimeoutMs = 90 * 60000, sshTimeoutMs = 20 * 60000 }) {
   const started = now();
   const minutes = () => `${Math.max(1, Math.round((now() - started) / 60000))} мин`;
   const { amount, currency } = await cloud.balance();
@@ -37,10 +35,9 @@ async function zomroTest({ cloud, run, notify, hostTrust, orders = null, cancel 
   out(`✓ Заказ отправлен: ${ordered.name}. Жду сборку до ${Math.round(buildTimeoutMs / 60000)} мин`);
   let server = null;
   try {
-    const shouldStop = stopper(cancel, now());
     server = await cloud.waitFor(ordered.name, {
       timeoutMs: buildTimeoutMs,
-      shouldStop,
+      shouldStop: stopper(cancel, now()),
       progress: ({ minutes: m, status }) => out(`  … собирается ${m} мин, состояние: ${status}`)
     });
     out(`✓ Сервер активен: id ${server.id}, IP ${server.ip} — через ${minutes()}`);
@@ -48,28 +45,13 @@ async function zomroTest({ cloud, run, notify, hostTrust, orders = null, cancel 
     // SSH открывается не сразу: облако ещё ставит систему
     const deadline = now() + sshTimeoutMs;
     while (!(await tcp(server.ip, 22))) {
-      shouldStop();
       if (now() >= deadline) throw new Error(`порт SSH ${server.ip}:22 не открылся за ${Math.round(sshTimeoutMs / 60000)} мин`);
       await wait(10000);
     }
     out(`✓ Порт SSH открыт — через ${minutes()}`);
-    const candidate = { ...server, provider: cloud.provider ?? 'zomro' };
-    let pin = hostTrust.verified(candidate);
-    if (!pin) {
-      hostTrust.request(candidate, deadline);
-      const instruction = `🔐 Пробный VPS. ${hostTrust.instruction(candidate)}`;
-      out(instruction);
-      await notify(instruction);
-      while (!pin && now() < deadline) {
-        shouldStop();
-        await wait(Math.min(5000, deadline - now()));
-        pin = hostTrust.verified(candidate);
-      }
-      if (!pin) throw new Error('ключ SSH пробного VPS не подтверждён в отведённое время');
-    }
 
     // вход по паролю root, заданному при заказе; пароль — через переменную окружения, не в аргументах
-    const res = await run('sshpass', ['-e', 'ssh', '-F', '/dev/null', ...sshHostOptions(pin.file), '-o', 'ConnectTimeout=20', '-o', 'PubkeyAuthentication=no', `root@${server.ip}`, 'uname -sr && . /etc/os-release && echo "$PRETTY_NAME"'], {
+    const res = await run('sshpass', ['-e', 'ssh', '-F', '/dev/null', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=20', '-o', 'PubkeyAuthentication=no', `root@${server.ip}`, 'uname -sr && . /etc/os-release && echo "$PRETTY_NAME"'], {
       env: { ...process.env, SSHPASS: ordered.password },
       timeoutMs: 60000
     });

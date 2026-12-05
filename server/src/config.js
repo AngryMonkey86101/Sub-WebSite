@@ -106,15 +106,7 @@ const LIMITS = {
   sweepInterval: 10 * MINUTE,
   // учёт трафика: показания счётчиков сервера VPN — раз в столько (traffic.js)
   trafficInterval: 5 * MINUTE,
-  browserSessionTtl: 7 * DAY,
-  telegramSessionTtl: DAY,
-  adminSessionTtl: 8 * HOUR,
-  personalLinkTtl: 90 * DAY,
-  adminLinkTtl: 30 * DAY,
-  legacyAdminLinkTtl: 7 * DAY,
-  adminFreshTtl: 10 * MINUTE,
-  adminCodeTtl: 5 * MINUTE,
-  adminCodeAttempts: 5,
+  cookieMaxAge: 365 * DAY,
   maxBodyBytes: 4 * 1024
 };
 

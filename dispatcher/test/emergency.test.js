@@ -70,7 +70,7 @@ test('аварийный переезд: 30 мин недоступен — за
   }
 });
 
-test('аварийный переезд: три попытки на аварию, новый цикл после освобождения замка', async () => {
+test('аварийный переезд: не больше трёх попыток на аварию; новая авария — заново; старый замок не мешает', async () => {
   const t = setup();
   try {
     for (let i = 1; i <= MAX_ATTEMPTS; i++) {
@@ -90,9 +90,7 @@ test('аварийный переезд: три попытки на аварию
     writeFileSync(join(t.dir, 'migration.lock'), '{}');
     utimesSync(join(t.dir, 'migration.lock'), new Date(later - 9 * HOUR), new Date(later - 9 * HOUR));
     t.at(later + 30 * MIN);
-    assert.deepEqual(await t.emergency.tick(t.down(later)), { action: 'running' });
-    rmSync(join(t.dir, 'migration.lock'));
-    assert.deepEqual(await t.emergency.tick(t.down(later)), { action: 'started', attempt: 1 });
+    assert.deepEqual(await t.emergency.tick(t.down(later)), { action: 'started', attempt: 1 }, 'замок старше 8 часов — упавший переезд, не мешает');
   } finally {
     t.cleanup();
   }

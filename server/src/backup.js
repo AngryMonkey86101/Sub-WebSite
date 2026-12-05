@@ -1,7 +1,4 @@
 import { spawn } from 'node:child_process';
-import { isDeepStrictEqual } from 'node:util';
-import { setTimeout as delay } from 'node:timers/promises';
-import { DatabaseSync } from 'node:sqlite';
 import { gzipSync } from 'node:zlib';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,8 +7,6 @@ import { createTar } from './tar.js';
 import { HOUR, DAY } from './config.js';
 import { PortalError } from './portal.js';
 import { wgPeers } from './amnezia.js';
-import { verifyVpnSnapshot, vpnChanges } from './vpnSnapshot.js';
-import { backupSigner, signedFiles } from './backupManifest.js';
 
 // Бэкап (этап 4): раз в сутки портал собирает всё, что нужно для переезда на новый сервер без
 // замены ключей у семьи, шифрует открытым ключом админа (age) и присылает файлом в Telegram.
@@ -85,21 +80,15 @@ function encryptWithAge(recipients) {
     });
 }
 
-function createBackup({ config, db, amnezia, telegram, notify, env = process.env, encrypt = null, now = () => Date.now(), wait = delay, log = console }) {
+function createBackup({ config, db, amnezia, telegram, notify, env = process.env, encrypt = null, now = () => Date.now(), log = console }) {
   const recipient = config.backup?.recipient ?? null;
   // ключ диспетчера в РФ: он забирает бэкап каждый час и при блокировке переезжает сам
   const dispatcher = config.backup?.dispatcher ?? null;
-  let problem = recipient && !RECIPIENT.test(recipient)
+  const problem = recipient && !RECIPIENT.test(recipient)
     ? 'BACKUP_AGE_RECIPIENT не похож на открытый ключ age: нужна строка age1… из 62 символов'
     : dispatcher && !RECIPIENT.test(dispatcher)
       ? 'DISPATCHER_AGE_RECIPIENT не похож на открытый ключ age: нужна строка age1… из 62 символов'
       : null;
-  let signer = null;
-  try {
-    signer = backupSigner(env.BACKUP_SIGNING_KEY?.trim());
-  } catch (err) {
-    problem ??= err.message;
-  }
   const configured = Boolean(recipient) && !problem;
   const seal = encrypt ?? (configured ? encryptWithAge(dispatcher ? [recipient, dispatcher] : [recipient]) : null);
   let running = null;
@@ -108,25 +97,19 @@ function createBackup({ config, db, amnezia, telegram, notify, env = process.env
     get: db.prepare('SELECT value FROM settings WHERE key = ?'),
     set: db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
     remove: db.prepare('DELETE FROM settings WHERE key = ?'),
-    event: db.prepare('INSERT INTO events (at, type, details) VALUES (?, ?, ?)')
+    event: db.prepare('INSERT INTO events (at, type, details) VALUES (?, ?, ?)'),
+    members: db.prepare('SELECT COUNT(*) AS n FROM members')
   };
-  const changes = vpnChanges(db);
   const setting = (key) => q.get.get(key)?.value ?? null;
   const save = (key, value) => (value == null ? q.remove.run(key) : q.set.run(key, String(value)));
 
   // Целостная копия базы, даже пока портал в неё пишет. Временный файл сразу удаляется.
-  function snapshotDb(server) {
+  function snapshotDb() {
     const dir = mkdtempSync(join(tmpdir(), 'family-vpn-backup-'));
     const file = join(dir, 'portal.sqlite');
     try {
-      db.prepare('VACUUM INTO ?').run(file);
-      const snapshot = new DatabaseSync(file, { readOnly: true });
-      try {
-        verifyVpnSnapshot(snapshot, server);
-        return { sqlite: readFileSync(file), members: snapshot.prepare('SELECT COUNT(*) AS n FROM members').get().n };
-      } finally {
-        snapshot.close();
-      }
+      db.exec(`VACUUM INTO '${file}'`);
+      return readFileSync(file);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -158,76 +141,29 @@ portal.sqlite  база портала: участники, выданные к�
 распакованные файлы удалите после восстановления.
 `;
 
-  async function serverSnapshot() {
+  // Зашифрованный архив в памяти
+  async function createArchive() {
+    if (!configured) throw new PortalError(400, problem ?? 'Бэкап не настроен: впишите открытый ключ age в BACKUP_AGE_RECIPIENT в .env (README, шаг 10)');
+    const time = now();
+    let server;
     try {
-      return await amnezia.serverBackup();
+      server = await amnezia.serverBackup();
     } catch (err) {
       throw new Error(`amnezia-api не отдал ключи сервера: ${err.message}`);
     }
-  }
-
-  function vpnContent({ generatedAt: _generatedAt, ...data }) {
-    return data;
-  }
-
-  async function consistentSnapshot() {
-    let problem;
-    for (const pause of [0, 500, 1000, 2000]) {
-      if (pause) await wait(pause);
-      const first = changes.status();
-      if (first.started_at !== null) {
-        problem = new Error('в SQLite осталась незавершённая операция с VPN-ключами');
-        continue;
-      }
-      const server = await serverSnapshot();
-      const time = now();
-      let snapshot;
-      try {
-        snapshot = snapshotDb(server);
-      } catch (err) {
-        problem = err;
-        continue;
-      }
-      const after = await serverSnapshot();
-      const last = changes.status();
-      if (last.started_at !== null || first.revision !== last.revision ||
-          !isDeepStrictEqual(vpnContent(server), vpnContent(after))) {
-        problem = new Error('состояние VPN изменилось во время снимка');
-        continue;
-      }
-      return { ...snapshot, server, time };
-    }
-    throw problem;
-  }
-
-  // Зашифрованный архив в памяти
-  function envelope(files, kind, time, bundle) {
-    const signed = signedFiles(files, { key: signer, kind, portalHost: new URL(config.publicUrl).hostname, at: time, bundle });
-    return seal(gzipSync(createTar(signed, { mtime: time })));
-  }
-
-  async function createCaddyArchive(data, bundle) {
-    if (!configured) throw new PortalError(400, problem ?? 'Бэкап не настроен');
-    if (!data.length) throw new Error('пустой архив Caddy');
-    return signer ? envelope([{ name: 'caddy.tar.gz', data }], 'caddy', now(), bundle) : seal(data);
-  }
-
-  async function createArchive({ bundle = null } = {}) {
-    if (!configured) throw new PortalError(400, problem ?? 'Бэкап не настроен: впишите открытый ключ age в BACKUP_AGE_RECIPIENT в .env (README, шаг 10)');
-    const { server, time, sqlite, members } = await consistentSnapshot();
     const files = [
       { name: 'README.txt', data: readme(time) },
       { name: 'env', data: envFile(time) },
       { name: 'amnezia.json', data: `${JSON.stringify(server, null, 2)}\n` },
-      { name: 'portal.sqlite', data: sqlite }
+      { name: 'portal.sqlite', data: snapshotDb() }
     ];
-    const data = await envelope(files, 'portal', time, bundle);
+    const data = await seal(gzipSync(createTar(files, { mtime: time })));
     // AmneziaWG — по разделам [Peer] в awg0.conf: в таблице клиентов бывают записи удалённых устройств
     const keys = Object.values(server).reduce((sum, part) => sum + (part?.wgConfig ? wgPeers(part.wgConfig).length : Array.isArray(part?.clients) ? part.clients.length : 0), 0);
     return {
       data,
       filename: `family-vpn-${stamp(time)}.tar.gz.age`,
-      caption: `💾 Бэкап ${stamp(time)} ${clock(time)} UTC: участников ${members}, ключей на сервере ${keys}, ${kilobytes(data.length)}. Зашифрован ключом ${shortKey(recipient)}${dispatcher ? ` и ключом диспетчера ${shortKey(dispatcher)}` : ''}. Восстановление — server/README.md, «Восстановление из бэкапа».`
+      caption: `💾 Бэкап ${stamp(time)} ${clock(time)} UTC: участников ${q.members.get().n}, ключей на сервере ${keys}, ${kilobytes(data.length)}. Зашифрован ключом ${shortKey(recipient)}${dispatcher ? ` и ключом диспетчера ${shortKey(dispatcher)}` : ''}. Восстановление — server/README.md, «Восстановление из бэкапа».`
     };
   }
 
@@ -287,7 +223,7 @@ portal.sqlite  база портала: участники, выданные к�
     };
   }
 
-  return { configured, run, tick, createArchive, createCaddyArchive, status };
+  return { configured, run, tick, createArchive, status };
 }
 
 export { createBackup, ENV_KEYS };

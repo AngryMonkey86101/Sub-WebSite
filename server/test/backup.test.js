@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { generateKeyPairSync, randomBytes, verify } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
@@ -77,7 +77,7 @@ function setup({ envExtra = {}, encrypt = null } = {}) {
     }
   };
   const quiet = { log: () => {}, error: () => {} };
-  const backup = createBackup({ config, db, amnezia, telegram, notify: (text) => notes.push(text), env: vars, encrypt, now, wait: async () => {}, log: quiet });
+  const backup = createBackup({ config, db, amnezia, telegram, notify: (text) => notes.push(text), env: vars, encrypt, now, log: quiet });
   const portal = createPortal({ db, config, amnezia, notify: () => {}, now });
   return { config, db, amnezia, telegram, notes, sent, backup, portal, now, tick: (ms) => (clock += ms) };
 }
@@ -91,54 +91,6 @@ function unpack(gz) {
   rmSync(join(out, 'backup.tar'));
   return out;
 }
-
-test('бэкап повторяет снимок, когда выдача ключа вклинилась между SQLite и Amnezia', async (t) => {
-  const { db, backup, portal, amnezia } = setup({ encrypt: async (data) => data });
-  t.after(() => db.close());
-  const { member, inviteToken } = portal.createMember({ role: 'admin' });
-  portal.activateInvite(inviteToken);
-  const original = amnezia.serverBackup;
-  let calls = 0;
-  let device;
-  amnezia.serverBackup = async () => {
-    const snapshot = await original();
-    if (++calls === 1) device = await portal.addDevice(member.id, { platform: 'ios', protocol: 'amneziawg3' });
-    return snapshot;
-  };
-  const { data } = await backup.createArchive();
-  assert.ok(calls >= 3);
-  const out = unpack(data);
-  const snapshot = openDatabase(join(out, 'portal.sqlite'));
-  try {
-    assert.equal(snapshot.prepare('SELECT client_id FROM devices').get().client_id, device.client_id);
-    const server = JSON.parse(readFileSync(join(out, 'amnezia.json')));
-    assert.ok(server.amneziaWg3.clients.some((entry) => entry.clientId === device.client_id));
-  } finally {
-    snapshot.close();
-    await portal.revokeDevice(member.id, device.id);
-  }
-});
-
-test('бэкап при незавершённой операции не отправляется как готовый', async (t) => {
-  const { db, backup, sent } = setup({ encrypt: async (data) => data });
-  t.after(() => db.close());
-  db.prepare('INSERT INTO vpn_changes (started_at) VALUES (?)').run(Date.now());
-  await assert.rejects(backup.run(), /незавершённая операция с VPN-ключами/);
-  assert.equal(sent.length, 0);
-});
-
-test('бэкап подписан ключом портала, закрытый ключ остаётся вне архива', async (t) => {
-  const pair = generateKeyPairSync('ed25519');
-  const secret = pair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
-  const { db, backup } = setup({ envExtra: { BACKUP_SIGNING_KEY: secret }, encrypt: async (data) => data });
-  t.after(() => db.close());
-  const { data } = await backup.createArchive();
-  const out = unpack(data);
-  const manifest = readFileSync(join(out, 'manifest.json'));
-  assert.equal(verify(null, manifest, pair.publicKey, readFileSync(join(out, 'manifest.sig'))), true);
-  assert.equal(JSON.parse(manifest).portalHost, 'm2pr7x.duckdns.org');
-  assert.ok(!gunzipSync(data).includes(secret));
-});
 
 test('бэкап: расшифровывается закрытым ключом age и содержит всё для переезда', { skip: !HAS_AGE && 'нет программы age' }, async () => {
   const { db, sent, backup, portal } = setup();

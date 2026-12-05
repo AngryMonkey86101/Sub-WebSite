@@ -69,8 +69,6 @@ function deviceStatus(device, peer, nowMs, { monthly = false } = {}) {
 
 // section — раздел для навигации админа: 'cabinet', 'admin' или 'shop'
 // miniApp — страница внутри Telegram: тема Telegram и сигнал «готово» (static/tg.js)
-const hasShortcut = (member) => member?.role !== 'admin' && Boolean(member?.sessionLinkHash);
-
 function layout({ title, member, body, section, miniApp = member?.sessionVia === 'tg' }) {
   const current = (name) => (section === name ? 'page' : 'false');
   return html`<!doctype html>
@@ -84,7 +82,7 @@ function layout({ title, member, body, section, miniApp = member?.sessionVia ===
 <title>${title} · Nomad VPN</title>
 <link rel="icon" href="/static/icon-192.png">
 <link rel="apple-touch-icon" href="/static/icon-180.png">
-${hasShortcut(member) ? html`<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">` : ''}
+${member?.token ? html`<link rel="manifest" href="/manifest.webmanifest?t=${member.token}">` : ''}
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/app.js" defer></script>
 ${miniApp ? html`<script src="/static/tg.js" defer></script>` : ''}
@@ -100,7 +98,6 @@ ${miniApp ? html`<script src="/static/tg.js" defer></script>` : ''}
     <a href="/admin" aria-current="${current('admin')}">Админка</a>
     <a href="/admin/shop" aria-current="${current('shop')}">Продажи</a>`
       : ''}
-    <form method="post" action="/logout"><button type="submit">Выйти</button></form>
   </nav>`
     : ''}
 </header>
@@ -139,15 +136,14 @@ function invitePage({ token, member }) {
   });
 }
 
-function personalLinkPage({ member, personalUrl, expiresAt, rotated }) {
+function personalLinkPage({ member, personalUrl, rotated }) {
   return layout({
     title: 'Личная ссылка',
     member,
     body: html`
       <h1>${rotated ? 'Новая личная ссылка' : 'Доступ получен'}</h1>
       ${rotated ? html`<p>Прежняя ссылка больше не работает.</p>` : ''}
-      <p>Сохраните личную ссылку в закладках или заметках. Она действует до ${formatMsk(expiresAt)}. Никому её не пересылайте.</p>
-      ${member.role === 'admin' ? html`<p>Для следующего входа и подтверждения действий понадобится одноразовый код.</p>` : ''}
+      <p>Ваша личная ссылка — сохраните её в закладки или в заметки. По ней вы откроете кабинет с любого устройства. Никому её не пересылайте.</p>
       ${copyField('personal-link', personalUrl, 2)}
       <p><a class="button" href="/">Открыть кабинет</a></p>`
   });
@@ -160,7 +156,7 @@ function homeScreenSection() {
   return html`
       <section data-install-section>
         <h2>Ярлык на экране «Домой»</h2>
-        <p class="muted">Ярлык работает, пока действует личная ссылка. После замены ссылки добавьте ярлык заново.</p>
+        <p class="muted">Ярлык открывает кабинет одним нажатием, без личной ссылки. Если выпустите новую личную ссылку, ярлык нужно добавить заново.</p>
         <button type="button" class="primary" data-install>Добавить на экран «Домой»</button>
         <details id="install-help">
           <summary>Как добавить вручную</summary>
@@ -260,7 +256,7 @@ function cabinetPage({ member, devices, statuses, protocols, traffic = null, slo
         <button type="submit" class="primary">Получить ключ</button>
       </form>`}
 
-      ${hasShortcut(member) ? homeScreenSection() : ''}
+      ${member.token ? homeScreenSection() : ''}
 
       <h2>Личная ссылка</h2>
       <p class="muted">Если кто-то мог увидеть вашу личную ссылку, выпустите новую — старая перестанет работать.</p>
@@ -667,27 +663,6 @@ function telegramLinkPage({ admin, url, expiresAt }) {
   });
 }
 
-function adminConfirmPage({ member, sent, message, canSend }) {
-  return layout({
-    title: 'Подтверждение входа',
-    member,
-    body: html`
-      <h1>Подтвердите вход администратора</h1>
-      ${message ? html`<p class="warning" role="alert">${message}</p>` : ''}
-      ${sent ? html`<p class="notice">Код отправлен в личный чат администратора. Он действует 5 минут.</p>` : ''}
-      ${canSend ? html`<form method="post" action="/admin/confirm/send">
-        <button type="submit">Отправить код в Telegram</button>
-      </form>` : ''}
-      <form method="post" action="/admin/confirm" class="stack">
-        <label>Одноразовый код
-          <input name="code" autocomplete="one-time-code" spellcheck="false" maxlength="43" required>
-        </label>
-        <button type="submit" class="primary">Подтвердить вход</button>
-      </form>
-      <p class="muted">Код также можно получить на сервере командой <code>node src/cli.js admin-code ${member.code}</code> в контейнере портала.</p>`
-  });
-}
-
 function rebootPage({ admin }) {
   return layout({
     title: 'Перезагрузка',
@@ -709,28 +684,11 @@ const orderLine = (order) => {
 // Что будет со скидкой пригласившего при полном возврате за заказ друга — для окна подтверждения
 function referralRefundNote(referral) {
   if (!referral) return '';
-  if (referral.used && referral.cutDays) return ` Этот покупатель пришёл по приглашению ${referral.code}, и тот уже купил со скидкой ${referral.percent}%: его срок убавится на ${referral.cutDays} дн. (галка «не убавлять» — простить).`;
-  if (referral.termReview) return ` Срок заказа со скидкой у ${referral.code} требует сверки.`;
+  if (referral.used) return ` Этот покупатель пришёл по приглашению ${referral.code}, и тот уже купил со скидкой ${referral.percent}%: его срок убавится на ${referral.cutDays} дн. (галка «не убавлять» — простить).`;
   return ` Скидка ${referral.percent}% у пригласившего ${referral.code} за этого друга будет снята${referral.pendingOrder ? `, его заказ №${referral.pendingOrder} со скидкой отменится` : ''}.`;
 }
 
 const ORDER_STATUS = { paid: 'оплачен', cancelled: 'отменён' };
-const PAYMENT_REVIEW = {
-  amount: 'сумма или валюта не совпадает',
-  buyer: 'оплата подтверждена, требуется найти покупателя',
-  capacity: 'оплата подтверждена, свободных мест нет',
-  creation: 'создание платежа не подтверждено',
-  identity: 'платёж не соответствует заказу',
-  overdue: 'сверка длится больше семи дней',
-  status: 'ответ ЮKassa содержит противоречивый статус'
-};
-const REFUND_STATUS = {
-  creating: 'ожидается ответ на запрос',
-  pending: 'ЮKassa обрабатывает возврат',
-  review: 'требуется сверка',
-  succeeded: 'возврат подтверждён',
-  canceled: 'возврат отклонён'
-};
 
 // Как принимаются деньги: ЮKassa (с адресом для HTTP-уведомлений) или вручную
 function paymentsBlock(payments) {
@@ -740,7 +698,7 @@ function paymentsBlock(payments) {
   return html`
       <p>💳 Оплата: <b>ЮKassa${payments.test ? ', тестовый магазин' : ''}</b>. Покупатель платит по кнопке в боте, доступ выдаётся сам, вам приходит «✅ Заказ … оплачен».</p>
       ${payments.test ? html`<p class="warning">Тестовый магазин: настоящие деньги не списываются. Для продаж впишите в .env ключи боевого магазина.</p>` : ''}
-      <p class="muted">Адрес для HTTP-уведомлений (ЮKassa → Интеграция → HTTP-уведомления, события payment.succeeded, payment.canceled и refund.succeeded): <b>${payments.notifyUrl}</b>. Портал также проверяет платежи и возвраты по расписанию.</p>`;
+      <p class="muted">Адрес для HTTP-уведомлений (ЮKassa → Интеграция → HTTP-уведомления, события payment.succeeded и payment.canceled): <b>${payments.notifyUrl}</b>. Без уведомлений тоже работает — портал проверяет платежи сам раз в минуту, просто чуть медленнее.</p>`;
 }
 const ORDER_METHOD = { manual: 'подтверждён вручную', trial: 'пробный период', yookassa: 'оплачен через ЮKassa' };
 
@@ -748,9 +706,7 @@ const ORDER_METHOD = { manual: 'подтверждён вручную', trial: '
 function shopPage({ admin, shop, notice, nowMs }) {
   const rows = [...shop.periods];
   while (rows.length < Math.min(MAX_PERIODS, shop.periods.length + 2)) rows.push({ count: '', unit: 'month', prices: [null, null, null, null] });
-  const saved = notice?.saved ? html`<p class="notice">Сохранено.</p>` : notice?.refunded ? html`<p class="notice">Возврат сделан, покупателю отправлено сообщение.</p>` : notice?.refund_pending ? html`<p class="notice">Запрос возврата сохранён. Состояние операции показано в разделе «Возвраты».</p>` : '';
-  const refundOrders = new Set(shop.refundsInProgress.map((refund) => refund.order_id));
-  const refunds = [...shop.refundsInProgress, ...shop.recentRefunds];
+  const saved = notice?.saved ? html`<p class="notice">Сохранено.</p>` : notice?.refunded ? html`<p class="notice">Возврат сделан, покупателю отправлено сообщение.</p>` : '';
   const r = shop.report;
   return layout({
     title: 'Продажи',
@@ -766,7 +722,7 @@ function shopPage({ admin, shop, notice, nowMs }) {
         : html`<p>⚪ Продажа <b>закрыта</b>${shop.whyClosed ? html`: ${shop.whyClosed}` : ''}. Покупатели видят «Продажа сейчас закрыта», купленный доступ работает.</p>
       ${shop.whyClosed ? '' : html`<form method="post" action="/admin/shop/open"><button type="submit" class="primary">Открыть продажу</button></form>`}`}
       ${paymentsBlock(shop.payments)}
-      <p class="muted">Места: занято ${shop.seats.used} из ${shop.seats.total}, в резерве ${shop.seats.reserved}, свободно ${shop.seats.free}.</p>
+      <p class="muted">Места: занято ${shop.seats.used} из ${shop.seats.total} (проданные устройства с действующим сроком; семья не считается).</p>
 
       <h2 id="report">Отчёт за 30 дней</h2>
       <p>Оплат: <b>${r.orders}</b> на ${formatRub(r.gross)}${r.refunds.count ? html`, возвратов: ${r.refunds.count} на ${formatRub(r.refunds.sum)}` : ''}. Итого: <b>${formatRub(r.net)}</b>.</p>
@@ -779,33 +735,17 @@ function shopPage({ admin, shop, notice, nowMs }) {
       ${shop.pending.length
         ? html`<ul class="members">${shop.pending.map((order) => html`
         <li>
-          <div class="member-head"><b>${orderLine(order)}</b> <span class="muted">${formatMsk(order.created_at)}${order.renew ? ' · продление' : order.member_id ? ' · ещё устройства' : ' · новый покупатель'}${order.payment_open ? ' · ждёт подтверждения ЮKassa' : ''}</span></div>
+          <div class="member-head"><b>${orderLine(order)}</b> <span class="muted">${formatMsk(order.created_at)}${order.renew ? ' · продление' : order.member_id ? ' · ещё устройства' : ' · новый покупатель'}${order.payment_id ? ' · ждёт оплаты в ЮKassa, доступ выдастся сам' : ''}</span></div>
           <div class="actions">
-            ${order.payment_open ? '' : html`<form method="post" action="/admin/orders/${order.id}/grant" data-confirm="Деньги по заказу №${order.id} пришли? Покупатель получит доступ.">
+            <form method="post" action="/admin/orders/${order.id}/grant" data-confirm="Деньги по заказу №${order.id} пришли? Покупатель получит доступ.">
               <button type="submit" class="primary">Оплачен — выдать доступ</button>
-            </form>`}
+            </form>
             <form method="post" action="/admin/orders/${order.id}/cancel" data-confirm="Отменить заказ №${order.id}?">
               <button type="submit" class="danger">Отменить</button>
             </form>
           </div>
         </li>`)}</ul>`
         : html`<p class="muted">Неоплаченных заказов нет.</p>`}
-
-      ${shop.paymentReview.length ? html`<h2 id="payment-review">Платежи на сверке</h2>
-      <ul class="events">${shop.paymentReview.map((order) => html`
-        <li>Заказ №${order.id} · ${formatRub(order.amount)} · ${PAYMENT_REVIEW[order.payment_review]}${order.payment_id ? html` · платёж <code>${order.payment_id}</code>` : ''}</li>
-      `)}</ul>` : ''}
-
-      ${refunds.length ? html`<h2 id="refunds">Возвраты</h2>
-      <ul class="events">${refunds.map((refund) => html`
-        <li>Заказ №${refund.order_id} · ${formatRub(refund.amount)} · ${REFUND_STATUS[refund.status]}${refund.reason ? html` (${refund.reason})` : ''}${refund.provider_id ? html` · операция <code>${refund.provider_id}</code>` : ''}</li>
-      `)}</ul>` : ''}
-
-      ${shop.accessReview.length ? html`<h2 id="access-review">Сроки доступа на сверке</h2>
-      <p class="muted">У этих заказов история мест неполная. Сроки, которые требуют сверки, сохранены.</p>
-      <ul class="events">${shop.accessReview.map((order) => html`
-        <li>Заказ №${order.id}${order.code ? html` · <b>${order.code}</b>` : ''} · ID мест ${order.slots}</li>
-      `)}</ul>` : ''}
 
       <h2 id="catalog">Тарифы и цены</h2>
       <p class="muted">Цена в рублях за весь срок. Пустая цена — такой вариант не продаётся. Чтобы убрать срок, очистите в карточке срок и все цены. Новый срок — в пустой карточке внизу. При продлении срок прибавляется к текущему.</p>
@@ -897,8 +837,8 @@ function shopPage({ admin, shop, notice, nowMs }) {
         ? html`<ul class="events">${shop.recent.map((order) => html`
         <li>
           <span class="muted">${formatMsk(order.paid_at ?? order.created_at)}</span> ${orderLine(order)} · ${order.status === 'paid' ? ORDER_METHOD[order.method] ?? ORDER_STATUS.paid : ORDER_STATUS[order.status] ?? order.status}${order.code ? html` · <b>${order.code}</b>` : ''}${order.refunded ? html` · <b>возвращено ${formatRub(order.refunded)}</b>` : ''}
-          ${order.status === 'paid' && order.kind === 'paid' && order.refunded < order.amount && !refundOrders.has(order.id)
-            ? html`<form method="post" action="/admin/orders/${order.id}/refund" class="inline refund" data-confirm="Вернуть деньги по заказу №${order.id}? Пустая сумма возвращает остаток (${order.amount - order.refunded} ₽). При полном возврате портал снимет оставшийся срок этого заказа. Возврат необратим.${referralRefundNote(order.referral)}">
+          ${order.status === 'paid' && order.kind === 'paid' && order.refunded < order.amount
+            ? html`<form method="post" action="/admin/orders/${order.id}/refund" class="inline refund" data-confirm="Вернуть деньги по заказу №${order.id}? Пустая сумма — всё, что ещё не вернули (${order.amount - order.refunded} ₽): срок покупателя уменьшится на срок заказа.${referralRefundNote(order.referral)} Возврат не отменить.">
             <input type="number" name="amount" min="1" max="${order.amount - order.refunded}" placeholder="${order.amount - order.refunded}" aria-label="Сумма возврата, ₽">
             ${order.referral?.used ? html`<label class="check"><input type="checkbox" name="forgive" value="1"> не убавлять срок ${order.referral.code}</label>` : ''}
             <button type="submit" class="danger">Вернуть деньги</button>
@@ -967,7 +907,6 @@ export {
   adminPage,
   inviteCreatedPage,
   telegramLinkPage,
-  adminConfirmPage,
   rebootPage,
   shopPage,
   errorPage,

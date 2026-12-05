@@ -1,7 +1,6 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { newRefCode } from './crypto.js';
 import { transaction } from './db.js';
-import { createSlotTerms } from './slotTerms.js';
 import { PortalError } from './portal.js';
 import { HOUR, DAY, PLATFORMS } from './config.js';
 import { esc, b, code } from './tgHtml.js';
@@ -41,12 +40,10 @@ const MAX_PERIODS = 8;
 const PAY_INFO_MAX = 300;
 // Неоплаченный заказ отменяется сам
 const ORDER_TTL = 3 * DAY;
-// Платёж ЮKassa: первый час опрашиваем каждую минуту, затем раз в 10 минут.
+// Платёж ЮKassa: первый час проверяется каждую минуту, потом раз в 10 минут, через 7 дней — бросаем
 const POLL_FAST = HOUR;
 const POLL_SLOW = 10 * 60 * 1000;
-const PAYMENT_REVIEW_AFTER = 7 * DAY;
-// ЮKassa хранит ключ 24 часа. Оставляем минуту на доставку повторного запроса.
-const PAYMENT_RETRY_WINDOW = DAY - 60 * 1000;
+const PAYMENT_GIVE_UP = 7 * DAY;
 const MSK = 3 * HOUR;
 // Напоминания о конце срока: за 3 дня и за 1 день
 const REMIND = [3, 1];
@@ -131,6 +128,12 @@ function termEnd(from, period, nowMs) {
   const d = new Date(base + MSK);
   const day = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
   return addPeriod(day, period) + DAY - MSK;
+}
+
+// Обратно: срок места без срока заказа (полный возврат продления)
+function termBack(until, period) {
+  const back = { ...period, count: -period.count };
+  return addPeriod(until + MSK, back) - MSK;
 }
 
 // Дата и время по Москве — так понятнее покупателю, чем UTC
@@ -227,18 +230,13 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     order: db.prepare('SELECT * FROM orders WHERE id = ?'),
     pendingOf: db.prepare("SELECT * FROM orders WHERE chat = ? AND status = 'pending' ORDER BY id DESC"),
     pending: db.prepare("SELECT * FROM orders WHERE status = 'pending' ORDER BY id"),
-    recent: db.prepare("SELECT o.*, m.code FROM orders o LEFT JOIN members m ON m.id = o.member_id WHERE o.status IN ('paid', 'cancelled') ORDER BY o.id DESC LIMIT ?"),
-    payOrder: db.prepare("UPDATE orders SET status = 'paid', method = ?, paid_at = ?, member_id = ?, chat = NULL, payment_open = 0, payment_url = NULL, payment_review = NULL, term_slots_recorded = 1 WHERE id = ?"),
+    recent: db.prepare("SELECT o.*, m.code FROM orders o LEFT JOIN members m ON m.id = o.member_id WHERE o.status != 'pending' ORDER BY o.id DESC LIMIT ?"),
+    // оплачен: из ожидания или отменённый у нас, но оплаченный в ЮKassa
+    payOrder: db.prepare("UPDATE orders SET status = 'paid', method = ?, paid_at = ?, member_id = ?, chat = NULL, payment_open = 0 WHERE id = ? AND status IN ('pending', 'cancelled')"),
     // отменён: номер чата остаётся, только пока ЮKassa ещё может сообщить об оплате
-    cancel: db.prepare("UPDATE orders SET status = 'cancelled', paid_at = ?, payment_url = NULL, chat = CASE WHEN payment_open = 1 THEN chat ELSE NULL END WHERE id = ? AND status = 'pending'"),
-    preparePayment: db.prepare('UPDATE orders SET payment_key = ?, payment_request = ?, payment_open = 1 WHERE id = ?'),
-    setPayment: db.prepare(`UPDATE orders SET payment_id = ?, payment_url = CASE WHEN status = 'pending' THEN ? ELSE NULL END, payment_request = NULL
-      WHERE id = ? AND payment_open = 1 AND payment_id IS NULL`),
-    closePayment: db.prepare(`UPDATE orders SET status = 'cancelled', paid_at = ?, payment_open = 0, payment_url = NULL,
-      payment_request = NULL, payment_review = NULL, chat = NULL WHERE id = ? AND payment_open = 1 AND payment_id IS ?`),
-    reviewPayment: db.prepare(`UPDATE orders SET status = 'review', payment_review = ?, payment_open = ?, payment_url = NULL
-      WHERE id = ? AND payment_open = 1 AND payment_review IS NOT ?`),
-    paymentsForReview: db.prepare("SELECT id, amount, payment_id, payment_review FROM orders WHERE status = 'review' ORDER BY id"),
+    cancel: db.prepare("UPDATE orders SET status = 'cancelled', paid_at = ?, chat = CASE WHEN payment_open = 1 THEN chat ELSE NULL END WHERE id = ? AND status = 'pending'"),
+    setPayment: db.prepare('UPDATE orders SET payment_id = ?, payment_url = ?, payment_open = 1 WHERE id = ?'),
+    closePayment: db.prepare("UPDATE orders SET payment_open = 0, chat = CASE WHEN status = 'pending' THEN chat ELSE NULL END WHERE id = ?"),
     byPayment: db.prepare('SELECT * FROM orders WHERE payment_id = ? AND payment_open = 1'),
     openPayments: db.prepare('SELECT * FROM orders WHERE payment_open = 1 ORDER BY id'),
     stale: db.prepare("SELECT * FROM orders WHERE status = 'pending' AND created_at <= ?"),
@@ -248,29 +246,18 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     refundsSince: db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(refunded), 0) AS sum FROM orders WHERE refunded > 0 AND refunded_at > ?"),
     activeClients: db.prepare("SELECT COUNT(*) AS n FROM members WHERE role = 'client' AND paid_until > ? AND status != 'paused'"),
     orderWithMember: db.prepare('SELECT o.*, m.code, m.telegram_chat, m.paid_until, m.role, m.status AS member_status FROM orders o LEFT JOIN members m ON m.id = o.member_id WHERE o.id = ?'),
-    markAccessReview: db.prepare('UPDATE orders SET access_review = ? WHERE id = ?'),
-    accessForReview: db.prepare('SELECT o.id, o.access_review AS slots, m.code FROM orders o LEFT JOIN members m ON m.id = o.member_id WHERE o.access_review IS NOT NULL ORDER BY o.id'),
     addRefund: db.prepare("UPDATE orders SET refunded = refunded + ?, refunded_at = ?, refund_id = COALESCE(?, refund_id) WHERE id = ? AND status = 'paid' AND refunded + ? <= amount"),
-    createRefund: db.prepare("INSERT INTO refund_operations (id, order_id, payment_id, amount, forgive, status, created_at) VALUES (?, ?, ?, ?, ?, 'creating', ?)"),
-    refund: db.prepare('SELECT * FROM refund_operations WHERE id = ?'),
-    activeRefund: db.prepare("SELECT * FROM refund_operations WHERE order_id = ? AND status IN ('creating', 'pending', 'review')"),
-    knownRefund: db.prepare('SELECT * FROM refund_operations WHERE provider_id = ?'),
-    oldRefund: db.prepare('SELECT 1 FROM orders WHERE refund_id = ?'),
-    openRefunds: db.prepare("SELECT * FROM refund_operations WHERE status IN ('creating', 'pending') ORDER BY created_at"),
-    refundsInProgress: db.prepare("SELECT order_id, provider_id, amount, status, reason FROM refund_operations WHERE status IN ('creating', 'pending', 'review') ORDER BY created_at"),
-    recentRefunds: db.prepare("SELECT order_id, provider_id, amount, status, reason FROM refund_operations WHERE status IN ('succeeded', 'canceled') ORDER BY created_at DESC, rowid DESC LIMIT 20"),
-    setRefundStatus: db.prepare('UPDATE refund_operations SET status = ?, provider_id = COALESCE(provider_id, ?), reason = ? WHERE id = ?'),
+    nextRefundAttempt: db.prepare('UPDATE orders SET refund_attempt = refund_attempt + 1 WHERE id = ?'),
     firstPaid: db.prepare("SELECT COUNT(*) AS n FROM orders o WHERE o.kind = 'paid' AND o.status = 'paid' AND o.paid_at > ? AND NOT EXISTS (SELECT 1 FROM orders p WHERE p.member_id = o.member_id AND p.kind = 'paid' AND p.status = 'paid' AND p.id < o.id)"),
     // кто брал пробный период и кто из них потом заплатил
     trialMembers: db.prepare("SELECT DISTINCT member_id FROM orders WHERE kind = 'trial' AND paid_at > ? AND member_id IS NOT NULL"),
     paidAfterTrial: db.prepare("SELECT COUNT(DISTINCT t.member_id) AS n FROM orders t JOIN orders p ON p.member_id = t.member_id AND p.kind = 'paid' AND p.status = 'paid' WHERE t.kind = 'trial' AND t.paid_at > ?"),
     // занятые места на сервере — места покупателей с действующим сроком
     seatsUsed: db.prepare('SELECT COUNT(*) AS n FROM slots WHERE until > ?'),
-    reservations: db.prepare("SELECT id, member_id, devices, renew FROM orders WHERE status = 'pending' OR (status = 'cancelled' AND payment_open = 1)"),
     clients: db.prepare("SELECT * FROM members WHERE role = 'client' ORDER BY paid_until DESC"),
     slot: db.prepare('SELECT * FROM slots WHERE id = ?'),
     slotsOf: db.prepare('SELECT * FROM slots WHERE member_id = ? ORDER BY until, id'),
-    insertSlot: db.prepare('INSERT INTO slots (id, member_id, until, reminder_sent, order_id, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+    insertSlot: db.prepare('INSERT INTO slots (member_id, until, reminder_sent, order_id, created_at) VALUES (?, ?, ?, ?, ?)'),
     extendSlot: db.prepare('UPDATE slots SET until = ?, reminder_sent = ?, ended = 0 WHERE id = ?'),
     setSlotUntil: db.prepare('UPDATE slots SET until = ?, ended = ? WHERE id = ?'),
     setSlotReminder: db.prepare('UPDATE slots SET reminder_sent = ? WHERE id = ?'),
@@ -312,7 +299,6 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     rewardTotals: db.prepare("SELECT COUNT(*) AS total, COUNT(revoked_at) AS revoked, COALESCE(SUM(EXISTS (SELECT 1 FROM orders o WHERE o.reward_id = r.id AND o.status = 'paid')), 0) AS used FROM rewards r"),
     discounts: db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(full_amount - amount), 0) AS sum FROM orders WHERE status = 'paid' AND kind = 'paid' AND discount_percent > 0 AND paid_at > ?")
   };
-  const slotTerms = createSlotTerms({ db, termEnd, parsePeriodKey });
   const event = (type, code = null, details = null) => q.event.run(now(), type, code, details);
   const inviteUrl = (token) => `${config.publicUrl}/i/${token}`;
   // Номер чата — короткое число, его хэш легко перебрать; HMAC с ключом из .env — нет
@@ -397,46 +383,16 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     event('referral_settings', null, `${referral.enabled ? 'включена' : 'выключена'}, ${referral.percent}%, через ${referral.holdDays} дн.`);
   }
 
-  function newSeatCount(order, at, renewals) {
-    const ids = idList(order.renew);
-    if (!ids) return order.devices;
-    let count = 0;
-    for (const id of ids) {
-      const slot = q.slot.get(id);
-      if (!slot || slot.member_id !== order.member_id) {
-        count += 1;
-      } else if (slot.until <= at && !renewals.has(id)) {
-        renewals.add(id);
-        count += 1;
-      }
-    }
-    return count;
-  }
-
-  function seatUsage(at, excludeOrderId = null) {
-    const total = settings().seats;
-    const used = q.seatsUsed.get(at).n;
-    const renewals = new Set();
-    let reserved = 0;
-    for (const order of q.reservations.all()) {
-      if (order.id !== excludeOrderId) reserved += newSeatCount(order, at, renewals);
-    }
-    return { total, used, reserved, renewals };
-  }
-
-  function hasCapacity(order, at, excludeOrderId = null) {
-    const { total, used, reserved, renewals } = seatUsage(at, excludeOrderId);
-    const newSeats = newSeatCount(order, at, new Set());
-    const needed = newSeatCount(order, at, renewals);
-    return newSeats === 0 || (used + newSeats <= total && (needed === 0 || used + reserved + needed <= total));
+  // Свободные места: проданные устройства с действующим сроком. Семья в счёт не идёт.
+  // Продление действующего места нового места не занимает.
+  function seatsFree() {
+    return settings().seats - q.seatsUsed.get(now()).n;
   }
 
   function seats() {
-    const { total, used, reserved } = seatUsage(now());
-    return { total, used, reserved, free: Math.max(0, total - used - reserved) };
+    const total = settings().seats;
+    return { total, used: total - seatsFree(), free: Math.max(0, seatsFree()) };
   }
-
-  const seatsFree = () => seats().free;
 
   function priceOf(key, devices) {
     const period = catalog().find((p) => p.key === key);
@@ -566,51 +522,34 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     if (!reward) return null;
     const using = q.orderUsing.get(reward.id);
     const used = using?.status === 'paid' && using.refunded < using.amount;
-    const reduction = used ? slotTerms.planReduction(using, now(), cutDays(reward, using) * DAY) : null;
-    return {
-      code: reward.code,
-      percent: reward.percent,
-      used,
-      cutDays: reduction ? reduction.days : 0,
-      termReview: Boolean(reduction?.reviewSlots.length),
-      pendingOrder: using?.status === 'pending' ? using.id : null
-    };
+    return { code: reward.code, percent: reward.percent, used, cutDays: used ? cutDays(reward, using) : 0, pendingOrder: using?.status === 'pending' ? using.id : null };
   }
 
   // Убавить срок пригласившему за потраченную скидку, которую друг «отменил» возвратом
-  function prepareReferrerCut(reward, used, why) {
-    const plannedDays = cutDays(reward, used);
-    const member = portal.memberById(reward.member_id);
-    const { pairs, reviewSlots, days } = slotTerms.planReduction(used, now(), plannedDays * DAY);
-    const review = reviewSlots.length > 0;
+  async function cutReferrer(reward, used, why) {
+    const days = cutDays(reward, used);
     q.revokeReward.run(now(), 'cut', days, reward.id);
-    if (!member) return { result: { code: null, days, newUntil: null } };
-    if (review) q.markAccessReview.run(reviewSlots.join(', '), used.id);
-    saveSlotTerms(member.id, pairs);
+    const member = portal.memberById(reward.member_id);
+    if (!member) return { code: null, days, newUntil: null };
+    // убавляется срок мест, оплаченных заказом со скидкой
+    const pairs = slotsPaidBy({ ...used, member_id: member.id }).map((slot) => ({ slot, until: Math.max(now(), slot.until - days * DAY) }));
+    await setSlotTerms(member.id, member.code, pairs);
     const newUntil = pairs.length ? Math.max(...pairs.map((x) => x.until)) : null;
     const dayWords = `${days} ${plural(days, UNITS.day.words)}`;
     event('referral_cut', member.code, `${dayWords}: ${why}`);
-    return {
-      result: { code: member.code, days, newUntil, termReview: review },
-      afterCommit: async () => {
-        if (review) notify(`⚠️ Заказ №${used.id}: срок по реферальной скидке требует сверки в разделе «Продажи».`);
-        await pauseExpiredSlots(member.id, member.code, pairs);
-        const current = portal.memberById(member.id);
-        if (current) await tell(current.telegram_chat, {
-          text: [
-            `↩️ ${b('Друг вернул деньги за доступ')}, а скидку ${reward.percent}% по его приглашению вы уже потратили (заказ №${used.id}).`,
-            ...(days ? [`Срок ${pairs.length === 1 ? 'ключа' : 'ключей'} этого заказа уменьшен на ${dayWords}.`] : []),
-            ...slotLines(current)
-          ].join('\n'),
-          buttons: [[{ text: '🔑 Мой доступ', action: 'keys' }]]
-        });
-      }
-    };
+    await tell(member.telegram_chat, {
+      text: [
+        `↩️ ${b('Друг вернул деньги за доступ')}, а скидку ${reward.percent}% по его приглашению вы уже потратили (заказ №${used.id}). Срок ${pairs.length === 1 ? 'ключа' : 'ключей'} этого заказа уменьшен на ${dayWords}.`,
+        ...slotLines(portal.memberById(member.id))
+      ].join('\n'),
+      buttons: [[{ text: '🔑 Мой доступ', action: 'keys' }]]
+    });
+    return { code: member.code, days, newUntil };
   }
 
   // Полный возврат за заказ друга: неиспользованная скидка пригласившего снимается (заказ, который
   // её занял и ждёт оплаты, отменяется), потраченная — убавляет срок, если админ не простил
-  function prepareReferralRefund(order, forgive) {
+  async function settleReferral(order, { forgive = false } = {}) {
     const reward = q.rewardOfFriend.get(order.id);
     if (!reward) return null;
     const using = q.orderUsing.get(reward.id);
@@ -618,10 +557,9 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
       if (forgive || using.refunded >= using.amount) {
         q.revokeReward.run(now(), 'forgiven', null, reward.id);
         event('referral_revoked', reward.code, `возврат за заказ №${order.id}, срок не убавлен`);
-        return { result: { code: reward.code, forgiven: true } };
+        return { code: reward.code, forgiven: true };
       }
-      const cut = prepareReferrerCut(reward, using, `возврат за заказ друга №${order.id}`);
-      return { ...cut, result: { ...cut.result, forgiven: false } };
+      return { ...(await cutReferrer(reward, using, `возврат за заказ друга №${order.id}`)), forgiven: false };
     }
     q.revokeReward.run(now(), 'refund', null, reward.id);
     let cancelled = null;
@@ -631,42 +569,36 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
       event('order_cancelled', reward.code, `№${using.id}: скидка по приглашению снята`);
     }
     event('referral_revoked', reward.code, `возврат за заказ №${order.id}`);
-    return {
-      result: { code: reward.code, revoked: true, cancelled },
-      afterCommit: () => tell(reward.telegram_chat, {
-        text: `↩️ ${b('Друг вернул деньги за доступ')} — скидка ${reward.percent}% по его приглашению снята.${cancelled ? ` Заказ №${cancelled} со скидкой отменён — оформите заказ заново.` : ''}`,
-        buttons: [[{ text: '🎁 Пригласить друга', action: 'invite' }]]
-      })
-    };
+    await tell(reward.telegram_chat, {
+      text: `↩️ ${b('Друг вернул деньги за доступ')} — скидка ${reward.percent}% по его приглашению снята.${cancelled ? ` Заказ №${cancelled} со скидкой отменён — оформите заказ заново.` : ''}`,
+      buttons: [[{ text: '🎁 Пригласить друга', action: 'invite' }]]
+    });
+    return { code: reward.code, revoked: true, cancelled };
   }
 
   // Заказ покупателя. Прежний неоплаченный заказ этого чата отменяется: висит не больше одного.
   // renew — продлить места ('all' или номер места), иначе — новые места на devices устройств
   // (тогда devices берётся из заказа, при продлении — по числу мест).
-  // С ЮKassa ссылка появляется после ответа API. Без ЮKassa возвращаем реквизиты перевода.
+  // С ЮKassa у заказа сразу есть платёж: { order, paymentUrl }; без неё — { order, payInfo }.
   async function createOrder(chat, key, devices, { renew = null } = {}) {
-    const { order, member, slots } = transaction(db, () => {
-      if (!isOpen()) throw new PortalError(409, 'Продажа сейчас закрыта');
-      const at = now();
-      const member = memberOf(chat);
-      const slots = renewTarget(member, renew);
-      const count = slots ? slots.length : devices;
+    if (!isOpen()) throw new PortalError(409, 'Продажа сейчас закрыта');
+    const member = memberOf(chat);
+    const slots = renewTarget(member, renew);
+    const count = slots ? slots.length : devices;
+    const found = priceOf(key, count);
+    if (!found) throw new PortalError(409, 'Такого тарифа больше нет');
+    // новые места и продление закончившихся занимают места на сервере
+    const needed = slots ? slots.filter((slot) => slot.until <= now()).length : count;
+    if (needed && seatsFree() < needed) throw new PortalError(409, 'Свободных мест на сервере сейчас нет');
+    const order = transaction(db, () => {
+      // скидку прежний заказ этого чата отдаёт новому: discountFor её уже считает свободной
       const deal = offer(chat, key, count);
-      if (!deal) throw new PortalError(409, 'Такого тарифа больше нет');
-      const renewIds = slots ? slots.map((slot) => slot.id).join(',') : null;
-      for (const old of q.pendingOf.all(String(chat))) q.cancel.run(at, old.id);
-      if (!hasCapacity({ member_id: member?.id, devices: count, renew: renewIds }, at)) {
-        throw new PortalError(409, 'Свободных мест на сервере сейчас нет');
-      }
+      for (const old of q.pendingOf.all(String(chat))) q.cancel.run(now(), old.id);
       const { discount } = deal;
       const id = Number(
-        q.insertOrder.run(member?.id ?? null, String(chat), key, count, deal.amount, at, renewIds, discount?.percent ?? 0, discount ? deal.price : null, discount?.kind ?? null, discount?.rewardId ?? null).lastInsertRowid
+        q.insertOrder.run(member?.id ?? null, String(chat), key, count, deal.amount, now(), slots ? slots.map((slot) => slot.id).join(',') : null, discount?.percent ?? 0, discount ? deal.price : null, discount?.kind ?? null, discount?.rewardId ?? null).lastInsertRowid
       );
-      if (yookassa) {
-        const description = `Доступ на ${periodLabel(parsePeriodKey(key))}, ${devicesLabel(count)}, заказ №${id}`;
-        q.preparePayment.run(randomUUID(), JSON.stringify({ description, returnUrl: returnUrl() }), id);
-      }
-      return { order: q.order.get(id), member, slots };
+      return q.order.get(id);
     });
     event('order_created', member?.code ?? null, `№${order.id}: ${describeOrder(order)}`);
     const who = !member ? 'новый покупатель' : slots ? `продление ${member.code}: ${slots.map(slotName).join(', ')}` : `ещё устройства ${member.code}`;
@@ -674,40 +606,22 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
       notify(`🧾 ${b(`Заказ №${order.id}`)}: ${esc(describeOrder(order))}, ${esc(who)}.\nПосле оплаты: ${code(`/grant ${order.id}`)}, отменить: ${code(`/cancel ${order.id}`)}`, { html: true });
       return { order, payInfo: settings().payInfo };
     }
+    let payment;
     try {
-      await sendPayment(order);
-    } catch (err) {
-      // Эти ответы отклоняют первый запрос. При сетевой ошибке результат неизвестен.
-      event('payment_failed', null, `№${order.id}: ${err.message}`);
-      notify(`⚠️ Заказ №${order.id}: ЮKassa не подтвердила создание платежа — ${err.message}`);
-      if ([400, 401, 403].includes(err.status) && q.closePayment.run(now(), order.id, null).changes) {
-        throw new PortalError(502, 'Оплата сейчас недоступна. Попробуйте через несколько минут.');
-      }
-    }
-    const current = q.order.get(order.id);
-    if (current.status === 'cancelled') throw new PortalError(409, `Заказ №${order.id} уже отменён`);
-    return { order: current, paymentUrl: current.payment_url, online: true };
-  }
-
-  const paymentRequests = new Map();
-
-  async function sendPayment(order) {
-    if (paymentRequests.has(order.id)) return paymentRequests.get(order.id);
-    const request = (async () => {
-      const payment = await yookassa.createPayment({
-        ...JSON.parse(order.payment_request),
+      payment = await yookassa.createPayment({
         orderId: order.id,
         amount: order.amount,
-        key: order.payment_key
+        description: `Доступ на ${periodLabel(parsePeriodKey(order.period))}, ${devicesLabel(order.devices)}, заказ №${order.id}`,
+        returnUrl: returnUrl()
       });
-      q.setPayment.run(payment.id, payment.url, order.id);
-    })();
-    paymentRequests.set(order.id, request);
-    try {
-      await request;
-    } finally {
-      paymentRequests.delete(order.id);
+    } catch (err) {
+      q.cancel.run(now(), order.id);
+      event('payment_failed', null, `№${order.id}: ${err.message}`);
+      notify(`⚠️ Заказ №${order.id}: ЮKassa не создала платёж — ${err.message}`);
+      throw new PortalError(502, 'Оплата сейчас недоступна. Попробуйте через несколько минут.');
     }
+    q.setPayment.run(payment.id, payment.url, order.id);
+    return { order: q.order.get(order.id), paymentUrl: payment.url };
   }
 
   const pendingOrder = (chat) => q.pendingOf.get(String(chat)) ?? null;
@@ -717,7 +631,7 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     if (!order || order.status !== 'pending' || (chat !== null && order.chat !== String(chat))) {
       throw new PortalError(404, `Неоплаченного заказа №${orderId} нет`);
     }
-    if (!q.cancel.run(now(), order.id).changes) throw new PortalError(409, `Заказ №${orderId} уже закрыт`);
+    q.cancel.run(now(), order.id);
     event('order_cancelled', null, `№${order.id}: ${by}`);
     if (by === 'покупатель') notify(`🚫 Заказ №${order.id} отменён покупателем`);
     return order;
@@ -752,31 +666,29 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
   // Оплаченный заказ, пробный период: продлить места или добавить новые (новому покупателю —
   // создать участника). Внутри транзакции — только база: включение ключей на сервере идёт после.
   // exact — срок ровно на period, без «до полуночи» (пробный период).
-  function applyOrder({ chat, member: known = null, period, devices, renew = null, orderId = null, exact = false, at = now() }) {
+  function applyOrder({ chat, member: known = null, period, devices, renew = null, orderId = null, exact = false }) {
     let member = known ?? memberOf(chat);
     let inviteToken = null;
     if (!member) {
       ({ member, inviteToken } = portal.createMember({ role: 'client', deviceLimit: devices, telegramChat: String(chat), inTransaction: true }));
     }
+    const wasPaused = member.status === 'paused' && member.pause_reason !== 'traffic';
     const touched = [];
     const existing = renew ? q.slotsOf.all(member.id).filter((slot) => renew.includes(slot.id)) : [];
     for (const slot of existing) {
-      const until = termEnd(slot.until, period, at);
+      const until = termEnd(slot.until, period, now());
       q.extendSlot.run(until, reminderLevel(until), slot.id);
-      slotTerms.record(slot.id, orderId, Math.max(at, slot.until), until);
-      touched.push({ ...slot, until, wasEnded: slot.ended === 1 || slot.until <= at });
+      touched.push({ ...slot, until, wasEnded: slot.ended === 1 || slot.until <= now() });
     }
     // новые места; при продлении — взамен мест, которые успели удалить, пока заказ ждал оплаты
     const fresh = renew ? renew.length - existing.length : devices;
     for (let k = 0; k < fresh; k++) {
-      const until = exact ? addPeriod(at, period) : termEnd(0, period, at);
-      const id = slotTerms.nextId();
-      q.insertSlot.run(id, member.id, until, reminderLevel(until), orderId, at);
-      slotTerms.record(id, orderId, at, until);
+      const until = exact ? addPeriod(now(), period) : termEnd(0, period, now());
+      const id = Number(q.insertSlot.run(member.id, until, reminderLevel(until), orderId, now()).lastInsertRowid);
       touched.push({ ...q.slot.get(id), wasEnded: false });
     }
     q.syncMember.run(member.id);
-    return { member: portal.memberById(member.id), inviteToken, slots: touched };
+    return { member: portal.memberById(member.id), inviteToken, slots: touched, wasPaused };
   }
 
   // Экран покупателю, когда доступ выдан или продлён. Кабинет открывается прямо в Telegram
@@ -786,8 +698,8 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     const cabinet = miniAppUrl(config) ? [[{ text: '📱 Открыть кабинет', webApp: miniAppUrl(config) }]] : [];
     if (inviteToken) {
       lines.push('', cabinet.length
-        ? 'Ваш личный кабинет — кнопка «Открыть кабинет», он откроется прямо в Telegram. В кабинете добавьте устройство и вставьте ключ в приложение AmneziaVPN. Для браузера откройте вторую кнопку в течение 3 дней и получите личную ссылку на 90 дней.'
-        : 'Откройте одноразовое приглашение в течение 3 дней, чтобы получить личную ссылку на 90 дней. В кабинете добавьте устройство и вставьте ключ в приложение AmneziaVPN.');
+        ? 'Ваш личный кабинет — кнопка «Открыть кабинет», он откроется прямо в Telegram. В кабинете добавьте устройство и вставьте ключ в приложение AmneziaVPN. Нужен кабинет в браузере — вторая кнопка: ссылка одноразовая и действует 3 дня, портал выдаст постоянную личную ссылку.'
+        : 'Ваш личный кабинет — кнопка ниже. Ссылка одноразовая и действует 3 дня: откройте её в браузере, портал выдаст постоянную личную ссылку. В кабинете добавьте устройство и вставьте ключ в приложение AmneziaVPN.');
       const browser = { text: cabinet.length ? '🌐 Кабинет в браузере' : '🔑 Открыть кабинет', url: inviteUrl(inviteToken) };
       return { text: lines.join('\n'), buttons: [...cabinet, [browser], [{ text: '❓ Как подключиться', action: 'help' }]] };
     }
@@ -796,13 +708,13 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     return { text: lines.join('\n'), buttons: [...cabinet, [{ text: '🔑 Мои ключи', action: 'keys' }]] };
   }
 
-  // Продление снимает только прежнюю общую паузу по истечению срока.
+  // После продления: участник на паузе (не по трафику) — возобновить целиком; иначе включить
+  // ключи мест, у которых срок уже кончился
   async function resumeAfter(result) {
     const { member } = result;
-    if (member.status === 'paused') {
-      if (member.pause_reason !== 'expired') return;
+    if (result.wasPaused) {
       try {
-        await portal.setPaused(member.id, false, { expectedPauseReason: 'expired' });
+        await portal.setPaused(member.id, false);
       } catch (err) {
         notify(`⚠️ ${member.code}: срок продлён, но ключи не включились — ${err.message}. Админка → «Возобновить»`);
       }
@@ -830,25 +742,15 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
   // Заказ оплачен: админ подтвердил перевод (method 'manual') или ЮKassa ('yookassa').
   // Оплату ЮKassa принимаем и по отменённому у нас заказу: деньги уже списаны.
   async function grantOrder(orderId, method = 'manual') {
-    const online = method === 'yookassa';
+    const order = q.order.get(orderId);
+    const payable = order && (order.status === 'pending' || (method === 'yookassa' && order.status === 'cancelled' && order.chat));
+    if (!payable) throw new PortalError(404, `Неоплаченного заказа №${orderId} нет`);
+    const period = parsePeriodKey(order.period);
     const result = transaction(db, () => {
-      const order = q.order.get(orderId);
-      if (online && !order?.payment_open) return undefined;
-      const payable = order?.status === 'pending' || (online && (order.status === 'cancelled' || order.payment_review === 'overdue'));
-      if (!payable || !order.chat) throw new PortalError(404, `Неоплаченного заказа №${orderId} нет`);
-      if (!online && order.payment_open) throw new PortalError(409, `Заказ №${orderId} ждёт подтверждения ЮKassa`);
-      const at = now();
-      const member = memberOf(order.chat);
-      if (!hasCapacity({ ...order, member_id: member?.id }, at, order.id)) {
-        if (online) return null;
-        throw new PortalError(409, 'Свободных мест на сервере сейчас нет');
-      }
-      const granted = applyOrder({ chat: order.chat, member, period: parsePeriodKey(order.period), devices: order.devices, renew: idList(order.renew), orderId: order.id, at });
-      q.payOrder.run(method, at, granted.member.id, order.id);
-      return { ...granted, order, reward: rewardReferrer(order, granted.member) };
+      const granted = applyOrder({ chat: order.chat, period, devices: order.devices, renew: idList(order.renew), orderId: order.id });
+      if (q.payOrder.run(method, now(), granted.member.id, order.id).changes === 0) throw new PortalError(409, `Заказ №${order.id} уже закрыт`);
+      return { ...granted, reward: rewardReferrer(order, granted.member) };
     });
-    if (!result) return result;
-    const { order } = result;
     await resumeAfter(result);
     const until = Math.max(...result.slots.map((slot) => slot.until));
     event('order_paid', result.member.code, `№${order.id}: ${describeOrder(order)}`);
@@ -859,10 +761,7 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     // заказ занял скидку, которую сняли, пока он ждал оплаты (друг вернул деньги), и всё же
     // оплачен (ЮKassa оживила отменённый заказ): срок убавляется, как за потраченную скидку
     const used = order.reward_id ? q.reward.get(order.reward_id) : null;
-    if (used?.revoked_reason === 'refund') {
-      const cut = transaction(db, () => prepareReferrerCut(used, q.order.get(order.id), `заказ №${order.id} оплачен со снятой скидкой`));
-      await cut.afterCommit?.();
-    }
+    if (used?.revoked_reason === 'refund') await cutReferrer(used, q.order.get(order.id), `заказ №${order.id} оплачен со снятой скидкой`);
     return { order, member: result.member, until };
   }
 
@@ -877,73 +776,83 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
 
   // Пробный период: сразу, без заказа и админа
   async function startTrial(chat) {
+    const { trial } = settings();
+    if (!trialAvailable(chat)) throw new PortalError(409, 'Пробный период уже использован');
+    if (seatsFree() < trial.devices) throw new PortalError(409, 'Свободных мест на сервере сейчас нет');
+    const period = { count: trial.days, unit: 'day' };
     const result = transaction(db, () => {
-      const { trial } = settings();
-      const at = now();
-      if (!trialAvailable(chat)) throw new PortalError(409, 'Пробный период уже использован');
-      if (!hasCapacity({ devices: trial.devices }, at)) throw new PortalError(409, 'Свободных мест на сервере сейчас нет');
-      const period = { count: trial.days, unit: 'day' };
-      q.addTrial.run(trialHash(chat), at);
-      const created = applyOrder({ chat, period, devices: trial.devices, exact: true, at });
-      q.insertTrial.run(created.member.id, periodKey(period), trial.devices, at, at);
-      return { ...created, period, devices: trial.devices };
+      q.addTrial.run(trialHash(chat), now());
+      const created = applyOrder({ chat, period, devices: trial.devices, exact: true });
+      q.insertTrial.run(created.member.id, periodKey(period), trial.devices, now(), now());
+      return created;
     });
-    event('trial_started', result.member.code, periodLabel(result.period));
-    notify(`🎁 ${b('Пробный доступ:')} ${code(result.member.code)}, ${periodLabel(result.period)}`, { html: true });
-    return accessScreen(result, `🎁 Пробный доступ на ${periodLabel(result.period)}, ${devicesLabel(result.devices)}.`);
+    event('trial_started', result.member.code, periodLabel(period));
+    notify(`🎁 ${b('Пробный доступ:')} ${code(result.member.code)}, ${periodLabel(period)}`, { html: true });
+    return accessScreen(result, `🎁 Пробный доступ на ${periodLabel(period)}, ${devicesLabel(trial.devices)}.`);
   }
 
   // Подарок или компенсация от админа: дни к сроку всех мест покупателя
   async function gift(code, days) {
+    const member = portal.memberByCode(code);
+    if (!member || member.role !== 'client') throw new PortalError(404, `Покупатель ${code} не найден`);
     const count = intField(days, { min: 1, max: 365, name: 'Дней' });
-    const result = transaction(db, () => {
-      const member = portal.memberByCode(code);
-      if (!member || member.role !== 'client') throw new PortalError(404, `Покупатель ${code} не найден`);
-      const renew = q.slotsOf.all(member.id).map((slot) => slot.id);
-      if (!renew.length) throw new PortalError(409, `У ${member.code} нет оплаченных мест`);
-      if (!hasCapacity({ member_id: member.id, renew: renew.join(',') }, now())) {
-        throw new PortalError(409, 'Свободных мест на сервере сейчас нет');
-      }
-      return applyOrder({ member, period: { count, unit: 'day' }, devices: 0, renew });
-    });
+    const slots = q.slotsOf.all(member.id);
+    if (!slots.length) throw new PortalError(409, `У ${member.code} нет оплаченных мест`);
+    const result = transaction(db, () => applyOrder({ member, period: { count, unit: 'day' }, devices: 0, renew: slots.map((slot) => slot.id) }));
     await resumeAfter(result);
-    event('gift', result.member.code, `${count} ${plural(count, UNITS.day.words)}`);
-    await tell(result.member.telegram_chat, accessScreen(result, `🎁 Вам добавлено ${count} ${plural(count, UNITS.day.words)}.`));
+    event('gift', member.code, `${count} ${plural(count, UNITS.day.words)}`);
+    await tell(member.telegram_chat, accessScreen(result, `🎁 Вам добавлено ${count} ${plural(count, UNITS.day.words)}.`));
     return result.member;
   }
 
   // Возврат денег по оплаченному заказу. amount — рубли, по умолчанию всё, что ещё не вернули.
   // ЮKassa — через API; ручная оплата — деньги админ возвращает сам, здесь только учёт.
-  function saveSlotTerms(memberId, pairs) {
-    slotTerms.applyChanges(pairs);
-    // ended = 0: уборка выключит ключ, если портал перезапустится до отправки команды.
-    for (const { slot, until } of pairs) q.setSlotUntil.run(until, 0, slot.id);
-    if (pairs.length) q.syncMember.run(memberId);
+  // Полный возврат уменьшает срок мест заказа: новые места заканчиваются сразу, продлённые —
+  // теряют срок заказа; у заказов до мест — все места покупателя, как было с общим сроком.
+  // Срок места вышел — его ключ на паузу. Частичный (компенсация) срок не трогает.
+  function refundSlots(order) {
+    if (!order.member_id) return [];
+    const period = parsePeriodKey(order.period);
+    const all = q.slotsOf.all(order.member_id);
+    const renew = idList(order.renew);
+    const own = all.filter((slot) => slot.order_id === order.id);
+    // свои места заказа (новые или взамен удалённых) заканчиваются сразу, продлённые — теряют срок заказа
+    const ended = own.map((slot) => ({ slot, until: Math.min(slot.until, now()) }));
+    if (renew) return [...all.filter((slot) => renew.includes(slot.id) && slot.order_id !== order.id).map((slot) => ({ slot, until: Math.max(now(), termBack(slot.until, period)) })), ...ended];
+    if (own.length) return ended;
+    const shift = addPeriod(order.paid_at, period) - order.paid_at;
+    return all.map((slot) => ({ slot, until: Math.max(now(), slot.until - shift) }));
   }
 
-  async function pauseExpiredSlots(memberId, memberCode, pairs) {
+  // Места, которые оплатил заказ: продлённые им и купленные им; у заказов до мест — все места
+  function slotsPaidBy(order) {
+    if (!order.member_id) return [];
+    const all = q.slotsOf.all(order.member_id);
+    const renew = idList(order.renew) ?? [];
+    const paid = all.filter((slot) => slot.order_id === order.id || renew.includes(slot.id));
+    return paid.length ? paid : all;
+  }
+
+  // Новые (меньшие) сроки мест: ключ места без срока — сразу на паузу. true — хоть один на паузе
+  async function setSlotTerms(memberId, memberCode, pairs) {
     let paused = false;
-    for (const { slot } of pairs) {
-      const current = q.slot.get(slot.id);
-      if (!current || current.ended || current.until > now()) continue;
+    for (const { slot, until } of pairs) {
+      // ended = 0: ключ выключит уборка, если здесь не получится
+      q.setSlotUntil.run(until, 0, slot.id);
+      if (until > now()) continue;
       try {
-        if (current.device_id) await portal.setDeviceEnabled(memberId, current.device_id, false);
-        const updated = q.slot.get(slot.id);
-        if (updated?.until === current.until) q.endSlot.run(slot.id);
+        if (slot.device_id) await portal.setDeviceEnabled(memberId, slot.device_id, false);
+        q.endSlot.run(slot.id);
         paused = true;
       } catch (err) {
         notify(`⚠️ ${memberCode}: срок уменьшен, но ключ не встал на паузу — ${err.message}. Уборка повторит через 10 минут`);
       }
     }
+    if (pairs.length) q.syncMember.run(memberId);
     return paused;
   }
 
   function refundPreview(orderId, value = null) {
-    if (q.activeRefund.get(orderId)) throw new PortalError(409, `Возврат по заказу №${orderId} уже проверяется. Откройте «Продажи».`);
-    return refundDetails(orderId, value);
-  }
-
-  function refundDetails(orderId, value = null) {
     const order = q.orderWithMember.get(orderId);
     if (!order || order.status !== 'paid' || order.kind !== 'paid') throw new PortalError(404, `Оплаченного заказа №${orderId} нет`);
     const left = order.amount - order.refunded;
@@ -951,145 +860,49 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     const amount = value === null || value === '' ? left : intField(value, { min: 1, max: left, name: 'Сумма возврата, ₽' });
     if (order.payment_id && !yookassa) throw new PortalError(409, 'Заказ оплачен через ЮKassa, а ЮKassa сейчас не подключена: верните деньги в личном кабинете ЮKassa');
     const full = amount === left;
-    const { pairs: slots, reviewSlots } = full ? slotTerms.planReduction(order, now()) : { pairs: [], reviewSlots: [] };
+    const period = parsePeriodKey(order.period);
+    // slots — места и их сроки после возврата; newUntil — самый поздний из них (null — срок не меняется)
+    const slots = full ? refundSlots(order) : [];
     const newUntil = slots.length ? Math.max(...slots.map((x) => x.until)) : null;
-    return { order, amount, full, slots, newUntil, reviewSlots, termReview: reviewSlots.length > 0, viaYooKassa: Boolean(order.payment_id), referral: full ? referralImpact(order.id) : null };
+    return { order, amount, full, slots, newUntil, viaYooKassa: Boolean(order.payment_id), periodLabel: periodLabel(period), referral: full ? referralImpact(order.id) : null };
   }
 
-  function applyRefund(preview, refundId, forgive) {
-    const { order, amount, full, slots } = preview;
+  // forgive — не убавлять срок пригласившему, если скидку за этого друга он уже потратил
+  async function refundOrder(orderId, value = null, { forgive = false } = {}) {
+    const preview = refundPreview(orderId, value);
+    const { order, amount, full, slots, newUntil } = preview;
+    let refundId = null;
+    let pending = false;
+    if (preview.viaYooKassa) {
+      let refund;
+      try {
+        refund = await yookassa.createRefund({
+          paymentId: order.payment_id,
+          amount,
+          description: `Возврат по заказу №${order.id}`,
+          // после обрыва связи повтор идёт с тем же ключом — деньги не вернутся дважды;
+          // после отказа ЮKassa — со следующим, иначе ЮKassa повторила бы тот же отказ
+          key: `family-vpn-refund-${order.id}-${order.refunded}-${amount}-${order.refund_attempt}`
+        });
+      } catch (err) {
+        throw new PortalError(502, `Возврат не сделан: ${err.message}`);
+      }
+      if (refund.status === 'canceled') {
+        q.nextRefundAttempt.run(order.id);
+        throw new PortalError(502, `ЮKassa отклонила возврат${refund.cancelReason ? ` (${refund.cancelReason})` : ''}`);
+      }
+      refundId = refund.id;
+      pending = refund.status === 'pending';
+    }
     if (q.addRefund.run(amount, now(), refundId, order.id, amount).changes === 0) throw new PortalError(409, `Возврат по заказу №${order.id} уже учтён`);
-    saveSlotTerms(order.member_id, slots);
-    if (preview.termReview) q.markAccessReview.run(preview.reviewSlots.join(', '), order.id);
+    const paused = await setSlotTerms(order.member_id, order.code, slots);
     event('order_refunded', order.code, `№${order.id}: ${formatRub(amount)}${full ? ', полностью' : ''}`);
-    return { preview, refundId, referral: full ? prepareReferralRefund(order, forgive) : null };
-  }
-
-  async function finishRefund({ preview, refundId, referral }) {
-    const { order, amount, slots, newUntil } = preview;
-    const paused = await pauseExpiredSlots(order.member_id, order.code, slots);
     const lines = [`💸 ${b(`Вам вернули ${formatRub(amount)}`)} по заказу №${order.id}.`];
     if (preview.viaYooKassa) lines.push('Деньги придут туда, откуда была оплата, — обычно за несколько дней, срок зависит от банка.');
-    const member = order.member_id ? portal.memberById(order.member_id) : null;
-    if (newUntil !== null) lines.push(newUntil <= now() ? 'Доступ по этому заказу закончен, ключи на паузе.' : 'Срок доступа уменьшен:', ...(newUntil > now() && member ? slotLines(member) : []));
+    if (newUntil !== null) lines.push(newUntil <= now() ? 'Доступ по этому заказу закончен, ключи на паузе.' : 'Срок доступа уменьшен:', ...(newUntil <= now() ? [] : slotLines(portal.memberById(order.member_id))));
     await tell(order.telegram_chat, { text: lines.join('\n'), buttons: [[{ text: '🔑 Мой доступ', action: 'keys' }]] });
-    if (preview.termReview) notify(`⚠️ Заказ №${order.id}: после возврата срок требует сверки в разделе «Продажи».`);
-    await referral?.afterCommit?.();
-    return { ...preview, refundId, pending: false, paused, referral: referral?.result ?? null };
-  }
-
-  async function recordRefund(operation, refund) {
-    const result = transaction(db, () => {
-      const current = q.refund.get(operation.id);
-      if (!['creating', 'pending'].includes(current.status)) return { status: current.status, refundId: current.provider_id };
-      const known = q.knownRefund.get(refund.id);
-      if ((known && known.id !== current.id) || q.oldRefund.get(refund.id)) {
-        q.setRefundStatus.run('review', null, 'Идентификатор возврата уже учитывался', current.id);
-        return { status: 'review', changed: true };
-      }
-      if ((current.provider_id && current.provider_id !== refund.id) || current.payment_id !== refund.paymentId ||
-          refund.amount?.currency !== 'RUB' || refund.amount?.value !== `${current.amount}.00` ||
-          !['succeeded', 'pending', 'canceled'].includes(refund.status)) {
-        q.setRefundStatus.run('review', refund.id, 'Данные ЮKassa не совпадают с запросом возврата', current.id);
-        return { status: 'review', refundId: refund.id, changed: true };
-      }
-      const { id: refundId, status } = refund;
-      if (status !== 'succeeded') {
-        q.setRefundStatus.run(status, refundId, refund.cancelReason, current.id);
-        return { status, refundId, changed: current.status !== status };
-      }
-      const order = q.order.get(current.order_id);
-      if (order.payment_id !== current.payment_id || order.refunded + current.amount > order.amount) {
-        q.setRefundStatus.run('review', refundId, 'Подтверждённый возврат не совпадает с остатком по заказу', current.id);
-        return { status: 'review', refundId, changed: true };
-      }
-      const effects = applyRefund(refundDetails(current.order_id, current.amount), refundId, Boolean(current.forgive));
-      q.setRefundStatus.run('succeeded', refundId, null, current.id);
-      return { status, refundId, effects, changed: true };
-    });
-    if (result.changed && result.status === 'review') {
-      notify(`⚠️ Заказ №${operation.order_id}: возврат требует сверки в разделе «Продажи».`);
-    }
-    if (result.changed && result.status === 'canceled') {
-      notify(`⚠️ Заказ №${operation.order_id}: ЮKassa отклонила возврат${refund.cancelReason ? ` (${refund.cancelReason})` : ''}.`);
-    }
-    return result.effects ? { ...result, receipt: await finishRefund(result.effects) } : result;
-  }
-
-  async function sendRefund(operation, firstAttempt = false) {
-    let refund;
-    try {
-      refund = await yookassa.createRefund({
-        paymentId: operation.payment_id,
-        amount: operation.amount,
-        description: `Возврат по заказу №${operation.order_id}`,
-        key: operation.id
-      });
-    } catch (err) {
-      if (firstAttempt && [400, 401, 403].includes(err.status)) {
-        const rejected = transaction(db, () => {
-          if (q.refund.get(operation.id).status !== 'creating') return false;
-          q.setRefundStatus.run('canceled', null, err.message, operation.id);
-          return true;
-        });
-        if (rejected) throw new PortalError(502, `ЮKassa отклонила запрос возврата: ${err.message}`);
-      }
-      log.error(`Результат запроса возврата по заказу №${operation.order_id} неизвестен:`, err.message);
-      return { status: 'creating' };
-    }
-    const result = await recordRefund(operation, refund);
-    if (firstAttempt && result.status === 'canceled') {
-      throw new PortalError(502, `ЮKassa отклонила возврат${refund.cancelReason ? ` (${refund.cancelReason})` : ''}`);
-    }
-    return result;
-  }
-
-  // forgive — сохранить срок пригласившего, который успел потратить скидку.
-  async function refundOrder(orderId, value = null, { forgive = false } = {}) {
-    const work = transaction(db, () => {
-      const preview = refundPreview(orderId, value);
-      if (!preview.viaYooKassa) return { effects: applyRefund(preview, null, forgive) };
-      const id = randomUUID();
-      q.createRefund.run(id, orderId, preview.order.payment_id, preview.amount, Number(forgive), now());
-      return { operation: q.refund.get(id) };
-    });
-    if (work.effects) return finishRefund(work.effects);
-    const result = await sendRefund(work.operation, true);
-    return result.receipt ?? {
-      amount: work.operation.amount,
-      refundId: result.refundId ?? null,
-      pending: result.status !== 'succeeded',
-      review: result.status === 'review',
-      newUntil: null
-    };
-  }
-
-  async function pollRefunds() {
-    for (const operation of q.openRefunds.all()) {
-      try {
-        if (operation.provider_id) {
-          await recordRefund(operation, await yookassa.getRefund(operation.provider_id));
-        } else if (now() - operation.created_at >= 0 && now() - operation.created_at < PAYMENT_RETRY_WINDOW) {
-          await sendRefund(operation);
-        } else {
-          const marked = transaction(db, () => {
-            if (q.refund.get(operation.id).status !== 'creating') return false;
-            q.setRefundStatus.run('review', null, 'Срок безопасного повтора истёк', operation.id);
-            return true;
-          });
-          if (marked) notify(`⚠️ Заказ №${operation.order_id}: срок повтора запроса возврата истёк. Сверьте результат в ЮKassa.`);
-        }
-      } catch (err) {
-        log.error(`Возврат по заказу №${operation.order_id} не проверен:`, err.message);
-      }
-    }
-  }
-
-  async function refundNotice(id) {
-    if (!yookassa || typeof id !== 'string') return 'ignored';
-    const operation = q.knownRefund.get(id);
-    if (operation?.status !== 'pending') return 'ignored';
-    return (await recordRefund(operation, await yookassa.getRefund(id))).status;
+    const referral = full ? await settleReferral(order, { forgive }) : null;
+    return { ...preview, refundId, pending, paused, referral };
   }
 
   // Отчёт о продажах за days дней и доход с начала года — для лимита самозанятого
@@ -1138,51 +951,29 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     return inviteUrl(portal.relinkMember(member.id).inviteToken);
   }
 
-  function reviewPayment(order, reason, details) {
-    if (q.reviewPayment.run(reason, reason === 'overdue' ? 1 : 0, order.id, reason).changes) {
-      event('payment_review', null, `№${order.id}: ${reason}`);
-      notify(`⚠️ Заказ №${order.id}: ${details}. Проверьте платёж в ЮKassa и раздел «Продажи».`);
-      return true;
-    }
-    return false;
-  }
-
   // Платёж ЮKassa: узнать состояние у API и довести заказ до конца
-  async function checkPayment({ id, payment_id: paymentId }) {
-    const payment = await yookassa.getPayment(paymentId);
-    const order = q.order.get(id);
-    if (!order?.payment_open || order.payment_id !== paymentId) return 'ignored';
-    if (payment.id !== paymentId || payment.orderId !== String(id) || (order.payment_key && payment.operationId !== order.payment_key)) {
-      reviewPayment(order, 'identity', `платёж ${paymentId} не соответствует заказу`);
+  async function checkPayment(order) {
+    const payment = await yookassa.getPayment(order.payment_id);
+    if (payment.orderId !== String(order.id)) {
+      q.closePayment.run(order.id);
+      notify(`⚠️ Платёж ${order.payment_id} не от заказа №${order.id} — проверьте в ЮKassa`);
       return 'mismatch';
     }
-    if (payment.status === 'succeeded') {
-      if (!payment.paid) {
-        reviewPayment(order, 'status', 'ЮKassa вернула противоречивый статус оплаты');
-        return 'mismatch';
-      }
+    if (payment.status === 'succeeded' && payment.paid) {
       if (payment.amount?.value !== `${order.amount}.00` || payment.amount?.currency !== 'RUB') {
-        reviewPayment(order, 'amount', `оплачено ${payment.amount?.value} ${payment.amount?.currency} вместо ${order.amount}.00 RUB`);
+        q.closePayment.run(order.id);
+        event('payment_mismatch', null, `№${order.id}: ${payment.amount?.value} ${payment.amount?.currency}`);
+        notify(`⚠️ Заказ №${order.id}: оплачено ${payment.amount?.value} ${payment.amount?.currency} вместо ${order.amount}.00 RUB. Доступ не выдан — разберитесь в ЮKassa, выдать вручную: /gift`);
         return 'mismatch';
       }
-      if (!order.chat) {
-        reviewPayment(order, 'buyer', 'оплата подтверждена, требуется найти покупателя');
-        return 'review';
-      }
-      const granted = await grantOrder(order.id, 'yookassa');
-      if (granted === null) {
-        if (reviewPayment(order, 'capacity', 'оплата подтверждена, свободных мест для выдачи доступа нет')) {
-          await tell(order.chat, {
-            text: `${b(`Оплата заказа №${order.id} подтверждена.`)} Доступ пока не выдан. Заказ передан администратору на проверку.`,
-            buttons: []
-          });
-        }
-        return 'review';
-      }
-      return granted ? 'paid' : 'ignored';
+      await grantOrder(order.id, 'yookassa');
+      return 'paid';
     }
     if (payment.status === 'canceled') {
-      if (q.closePayment.run(now(), order.id, paymentId).changes && order.status === 'pending') {
+      const wasPending = order.status === 'pending';
+      if (wasPending) q.cancel.run(now(), order.id);
+      q.closePayment.run(order.id);
+      if (wasPending) {
         event('order_cancelled', null, `№${order.id}: оплата не прошла (${payment.cancelReason ?? 'отменена'})`);
         await tell(order.chat, {
           text: `${b(`Оплата заказа №${order.id} не прошла`)} или время на оплату вышло. Деньги не списаны. Оформите заказ заново.`,
@@ -1190,9 +981,6 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
         });
       }
       return 'canceled';
-    }
-    if (now() - order.created_at >= PAYMENT_REVIEW_AFTER) {
-      reviewPayment(order, 'overdue', 'платёж не завершился за семь дней');
     }
     return payment.status;
   }
@@ -1207,28 +995,19 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     try {
       for (const order of q.openPayments.all()) {
         const age = now() - order.created_at;
-        const interval = order.payment_review === 'overdue' ? HOUR : age < POLL_FAST ? 0 : POLL_SLOW;
-        if (now() - (lastCheck.get(order.id) ?? 0) < interval) continue;
+        if (age > PAYMENT_GIVE_UP) {
+          q.closePayment.run(order.id);
+          continue;
+        }
+        if (now() - (lastCheck.get(order.id) ?? 0) < (age < POLL_FAST ? 0 : POLL_SLOW)) continue;
         lastCheck.set(order.id, now());
         try {
-          if (order.payment_id) {
-            await checkPayment(order);
-          } else if (order.payment_request && age >= 0 && age < PAYMENT_RETRY_WINDOW) {
-            await sendPayment(order);
-            const current = q.order.get(order.id);
-            if (current?.payment_open && current.payment_id) await checkPayment(current);
-          } else if (!paymentRequests.has(order.id)) {
-            reviewPayment(order, 'creation', 'создание платежа не подтверждено в срок безопасного повтора');
-          }
+          await checkPayment(order);
         } catch (err) {
           log.error(`Платёж заказа №${order.id} не проверен:`, err.message);
-          if (order.payment_id && age >= PAYMENT_REVIEW_AFTER) {
-            reviewPayment(order, 'overdue', 'платёж не удалось сверить за семь дней');
-          }
         }
       }
-      for (const id of lastCheck.keys()) if (!q.order.get(id)?.payment_open) lastCheck.delete(id);
-      await pollRefunds();
+      for (const id of lastCheck.keys()) if (!q.byPayment.get(q.order.get(id)?.payment_id ?? '')) lastCheck.delete(id);
     } finally {
       polling = false;
     }
@@ -1373,10 +1152,6 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
       whyClosed: whyClosed(value),
       seats: seats(),
       pending: q.pending.all(),
-      paymentReview: q.paymentsForReview.all(),
-      accessReview: q.accessForReview.all(),
-      refundsInProgress: q.refundsInProgress.all(),
-      recentRefunds: q.recentRefunds.all(),
       // у оплаченных — что будет со скидкой пригласившего при полном возврате
       recent: q.recent.all(20).map((order) => ({ ...order, referral: order.status === 'paid' && order.kind === 'paid' ? referralImpact(order.id) : null })),
       referralStats: { ...q.referralTotals.get(), rewards: q.rewardTotals.get() },
@@ -1412,7 +1187,6 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     grantOrder,
     refundPreview,
     refundOrder,
-    refundNotice,
     salesReport,
     startTrial,
     gift,
