@@ -113,6 +113,7 @@ async function main(argv, {
   out = console.log,
   write = (data) => process.stdout.write(data),
   dns = systemDns,
+  sleep = delay,
   publicIp = () => detectPublicIp(),
   fetch = globalThis.fetch,
   encrypt = null,
@@ -146,7 +147,9 @@ async function main(argv, {
     db,
     notify: telegram.notify,
     fetch,
-    dns
+    dns,
+    // В CLI итоговую ошибку выводит describeStatus или обработчик PortalError.
+    log: { log: out, error: () => {} }
   });
 
   try {
@@ -180,7 +183,7 @@ async function main(argv, {
       }
       case 'duckdns': {
         if (!watchdog.configured) throw new PortalError(400, describeStatus(watchdog.status()).join('\n'));
-        const status = values.takeover ? await watchdog.takeover() : await watchdog.tick();
+        const status = values.takeover ? await watchdog.takeover({ retry: true, sleep }) : await watchdog.tick();
         if (values.takeover && status.state === 'error') throw new PortalError(502, status.message);
         for (const line of describeStatus(status)) out(line);
         return;

@@ -41,6 +41,7 @@ function fakeNet(ip = OLD) {
     if (parsed.hostname === 'www.duckdns.org') {
       if (state.duckdns === 'down') throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
       state.updates.push(Object.fromEntries(parsed.searchParams));
+      if (typeof state.duckdns === 'function') return state.duckdns(url, state.updates.length);
       return new Response(state.duckdns === 'OK' ? `OK\n${parsed.searchParams.get('ip')}\n\nUPDATED` : 'KO');
     }
     const answer = state.sources[url];
@@ -64,7 +65,7 @@ const quiet = () => {
   return { lines, log: (...a) => lines.push(a.join(' ')), error: (...a) => lines.push(a.join(' ')) };
 };
 
-test('CLI DuckDNS: отказ переключения возвращает ошибку вызывающему скрипту', async () => {
+async function withTakeover(check) {
   const saved = { ...process.env };
   Object.assign(process.env, {
     PUBLIC_URL: `https://${PORTAL}`, VPN_HOST: VPN, AMNEZIA_API_KEY: 'test',
@@ -74,13 +75,60 @@ test('CLI DuckDNS: отказ переключения возвращает ош
   try {
     const net = fakeNet(NEW);
     net.state.dns = { [VPN]: [OLD], [PORTAL]: [OLD] };
-    net.state.duckdns = 'KO';
-    await assert.rejects(main(['duckdns', '--takeover'], { out: () => {}, fetch: net.fetch, dns: net.dns }), /DuckDNS отклонил обновление/);
-    assert.equal(net.state.updates.length, 1);
+    const lines = [];
+    const waits = [];
+    const run = () => main(['duckdns', '--takeover'], {
+      out: (line) => lines.push(line), fetch: net.fetch, dns: net.dns, sleep: async (ms) => waits.push(ms)
+    });
+    await check({ net, lines, waits, run });
   } finally {
     process.env = saved;
   }
-});
+}
+
+test('CLI DuckDNS: явный отказ возвращается скрипту без повторов', () => withTakeover(async ({ net, waits, run }) => {
+  net.state.duckdns = 'KO';
+  await assert.rejects(run(), /DuckDNS отклонил обновление.*попытка 1\/3, HTTP 200, ответ «KO»/);
+  assert.equal(net.state.updates.length, 1);
+  assert.deepEqual(waits, []);
+}));
+
+test('CLI DuckDNS: повторяет тот же запрос, учитывает Retry-After и выводит попытки при успехе', () =>
+  withTakeover(async ({ net, lines, waits, run }) => {
+    net.state.duckdns = (url, n) => {
+      net.setIp(OTHER);
+      if (n === 1) return new Response('Bad Gateway\r\n' + url, { status: 502 });
+      if (n === 2) return new Response('KO', { status: 429, headers: { 'Retry-After': '23' } });
+      return new Response(`OK\r\n${NEW}\r\n\r\nNOCHANGE`);
+    };
+    await run();
+    assert.deepEqual(waits, [5000, 23000]);
+    assert.deepEqual(net.state.updates, Array(3).fill({ domains: 'k4tq9v,m2pr7x', token: TOKEN, ip: NEW, verbose: 'true' }));
+    assert.match(lines[0], /^⚠ .*попытка 1\/3, HTTP 502, ответ «Bad Gateway». Повтор через 5 с/);
+    assert.match(lines[1], /^⚠ .*попытка 2\/3, HTTP 429, ответ «KO». Повтор через 23 с/);
+    assert.match(lines[2], /^✓ DuckDNS .*попытка 3\/3, HTTP 200, ответ «OK»/);
+    assert.ok(!lines.join('\n').includes(TOKEN));
+  }));
+
+test('CLI DuckDNS: три неудачи, без утечки токена из ошибки сети, тела и адреса запроса', () =>
+  withTakeover(async ({ net, lines, waits, run }) => {
+    net.state.duckdns = (url, n) => {
+      if (n === 1) throw new TypeError(url, { cause: { code: 'ETIMEDOUT' } });
+      if (n === 2) return new Response(`<html>${url}</html>\nDNS_PHASE accepted`, { status: 503 });
+      return new Response(`Error ${TOKEN}\nDNS_PHASE accepted`, { status: 500 });
+    };
+    await assert.rejects(run(), (err) => {
+      assert.match(err.message, /попытка 3\/3, HTTP 500, ответ «нестандартный, содержимое скрыто»/);
+      const output = [...lines, err.message].join('\n');
+      assert.ok(!output.includes(TOKEN));
+      assert.doesNotMatch(output, /DNS_PHASE|token=|https:/);
+      return true;
+    });
+    assert.match(lines[0], /ETIMEDOUT.*попытка 1\/3, нет HTTP-ответа/);
+    assert.match(lines[1], /попытка 2\/3, HTTP 503, ответ «HTML»/);
+    assert.deepEqual(waits, [5000, 15000]);
+    assert.equal(net.state.updates.length, 3);
+  }));
 
 function setup({ ip = OLD, names = [VPN, PORTAL], token = TOKEN, db = openDatabase(':memory:') } = {}) {
   const net = fakeNet(ip);
@@ -99,6 +147,50 @@ function setup({ ip = OLD, names = [VPN, PORTAL], token = TOKEN, db = openDataba
   const events = (type) => db.prepare('SELECT * FROM events WHERE type = ?').all(type);
   return { db, net, notes, log, watchdog, events };
 }
+
+test('DuckDNS: ошибочный HTTP с OK, пустой ответ и обрыв чтения не подтверждают смену IP', async (t) => {
+  const { db, net, watchdog, notes, log, events } = setup();
+  t.after(() => db.close());
+  await watchdog.tick();
+  net.setIp(NEW);
+  const waits = [];
+  net.state.duckdns = (url, n) => {
+    if (n === 1) return new Response('OK', { status: 503, headers: { 'Retry-After': new Date(now() + 12000).toUTCString() } });
+    if (n === 2) return new Response('');
+    const body = new ReadableStream({ start(controller) { controller.error(new Error(url)); } });
+    return new Response(body, { status: 408 });
+  };
+  const status = await watchdog.takeover({ retry: true, sleep: async (ms) => waits.push(ms) });
+  assert.equal(status.state, 'error');
+  assert.match(log.lines[0], /HTTP 503, ответ «OK»/);
+  assert.match(log.lines[1], /HTTP 200, ответ «пустой»/);
+  assert.match(status.message, /HTTP 408, ответ не прочитан/);
+  assert.deepEqual(waits, [12000, 15000]);
+  assert.deepEqual(events('ip_changed'), []);
+  assert.equal(db.prepare("SELECT value FROM settings WHERE key = 'duckdns_ip'").get().value, OLD);
+  assert.deepEqual(notes, []);
+  assert.ok(!JSON.stringify([status, log.lines]).includes(TOKEN));
+});
+
+test('DuckDNS: без повторов при HTTP 403, долгом Retry-After и фоновой проверке', async (t) => {
+  const { db, net, watchdog, log } = setup();
+  t.after(() => db.close());
+  await watchdog.tick();
+  net.setIp(NEW);
+  const waits = [];
+  const take = () => watchdog.takeover({ retry: true, sleep: async (ms) => waits.push(ms) });
+  net.state.duckdns = () => new Response('Forbidden ' + TOKEN.toUpperCase(), { status: 403 });
+  assert.match((await take()).message, /HTTP 403, ответ «нестандартный, содержимое скрыто»/);
+  net.state.duckdns = () => new Response(TOKEN.repeat(200), { status: 400 });
+  assert.match((await take()).message, /HTTP 400, ответ «длиннее 4 КБ, содержимое скрыто»/);
+  net.state.duckdns = () => new Response('Too Many Requests', { status: 429, headers: { 'Retry-After': '120' } });
+  assert.match((await take()).message, /HTTP 429.*Retry-After больше 60 с/);
+  net.state.duckdns = () => new Response('Service Unavailable', { status: 503 });
+  assert.match((await watchdog.tick()).message, /HTTP 503, ответ «Service Unavailable»/);
+  assert.deepEqual(waits, []);
+  assert.equal(net.state.updates.length, 4);
+  assert.ok(!log.lines.join('\n').toLowerCase().includes(TOKEN));
+});
 
 test('сторож: не настроен — ничего не делает', async () => {
   const { watchdog, net } = setup({ token: null });

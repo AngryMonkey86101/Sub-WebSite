@@ -106,6 +106,7 @@ async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', f
     const script = args.at(-1);
     log.root.push({ args, script, input: options.input ? Buffer.from(options.input) : null, password: options.env?.SSHPASS });
     const forced = ssh?.(script);
+    if (forced?.code === 0 && /restore\.sh --finish/.test(script)) namesMoved = true;
     if (forced) return forced;
     if (/restore\.sh --prepare/.test(script)) {
       if (failAt === 'prepare') return { code: 1, stdout: Buffer.from('▶ 4/7 AmneziaWG\n'), stderr: '✗ Остановка на шаге «4/7 AmneziaWG»' };
@@ -321,6 +322,37 @@ test('переезд: старый доступен из РФ, но не зам�
   assert.ok(!w.log.root.some((c) => /--finish/.test(c.script)));
   assert.deepEqual(w.log.removed, ['7300001'], 'новый сервер удалён');
   assert.deepEqual(w.log.unfreezes, []);
+});
+
+test('переезд: попытки DuckDNS остаются в журнале после успеха и после ошибки на шаге 7', async () => {
+  const first = '⚠ DuckDNS не подтвердил обновление — попытка 1/3, HTTP 502, ответ «Bad Gateway». Повтор через 5 с';
+  const success = '✓ DuckDNS — попытка 2/3, HTTP 200, ответ «OK»';
+  const refusal = 'DuckDNS не подтвердил обновление — попытка 2/3, HTTP 403, ответ «Forbidden»';
+  const noise = '✓ сообщение Docker\n'.repeat(14);
+  for (const ok of [true, false]) {
+    const result = {
+      code: ok ? 0 : 1,
+      stdout: Buffer.from(`▶ 7/7 Имена DuckDNS и HTTPS\nDNS_NAMES proxyizi.duckdns.org vpn-fixture.duckdns.org\n${first}\n` +
+        (ok ? `${success}\nDNS_PHASE accepted\n${noise}` : 'DNS_PHASE requested\n')),
+      stderr: ok ? '' : `${noise}${refusal}\n✗ Остановка на шаге «7/7 Имена DuckDNS и HTTPS»`
+    };
+    const w = await world(`duckdns-retry-${ok}`, {
+      fakeAge: true, ssh: (script) => /restore\.sh --finish/.test(script) ? result : undefined
+    });
+    if (ok) {
+      assert.equal((await w.migration.migrate()).ok, true);
+    } else {
+      await assert.rejects(w.migration.migrate(), /HTTP 403/);
+      const saved = readFileSync(join(w.dataDir, 'migration', 'last-failure.log'), 'utf8');
+      assert.ok(saved.includes(first) && saved.includes(refusal));
+      assert.deepEqual(w.log.removed, []);
+      assert.deepEqual(w.log.unfreezes, []);
+    }
+    const output = w.log.out.join('\n');
+    assert.ok(output.includes(first) && output.includes(ok ? success : refusal));
+    assert.equal(w.log.root.filter(({ script }) => /restore\.sh --finish/.test(script)).length, 1);
+    assert.equal(w.log.orders.length, 1);
+  }
 });
 
 test('переезд: сбой подготовки — старый не тронут, новый удалён', { skip: !HAS_TOOLS && 'нет age' }, async () => {

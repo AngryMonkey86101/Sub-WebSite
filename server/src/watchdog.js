@@ -1,6 +1,7 @@
 import { isIPv4 } from 'node:net';
 import * as systemDns from 'node:dns/promises';
 import { MINUTE } from './config.js';
+import { updateDuckDns } from './duckdns.js';
 
 // Сторож IP (этап 3): раз в минуту сверяет внешний IPv4 сервера с записями DuckDNS и, если IP
 // сменился, сам обновляет записи. Ключи у семьи собраны с именем DuckDNS, поэтому после смены IP
@@ -101,27 +102,7 @@ function createWatchdog({ settings, names, db, notify, fetch = globalThis.fetch,
     return result;
   }
 
-  async function update(ip) {
-    const query = new URLSearchParams({
-      domains: hosts.map((h) => h.slice(0, -'.duckdns.org'.length)).join(','),
-      token: settings.token,
-      ip,
-      verbose: 'true'
-    });
-    let text;
-    try {
-      const res = await fetch(`https://www.duckdns.org/update?${query}`, { signal: AbortSignal.timeout(15000) });
-      text = await res.text();
-    } catch (err) {
-      // текст ошибки без адреса запроса, а значит и без токена
-      throw new Error(`DuckDNS недоступен (${err.cause?.code ?? err.name})`);
-    }
-    if (text.split('\n')[0].trim() !== 'OK') {
-      throw new Error('DuckDNS отклонил обновление — проверьте DUCKDNS_TOKEN в .env и что имена есть в этом аккаунте');
-    }
-  }
-
-  async function check({ force = false } = {}) {
+  async function check({ force = false, retry = false, sleep } = {}) {
     const ip = await detectPublicIp({ fetch });
     if (!ip) return fail('не удалось узнать внешний IP сервера');
     let found;
@@ -165,7 +146,7 @@ function createWatchdog({ settings, names, db, notify, fetch = globalThis.fetch,
     }
 
     try {
-      await update(ip);
+      await updateDuckDns({ hosts, ip, token: settings.token, fetch, now, log, retry, sleep });
     } catch (err) {
       return fail(err.message);
     }
@@ -205,7 +186,7 @@ function createWatchdog({ settings, names, db, notify, fetch = globalThis.fetch,
     configured,
     status: () => status,
     tick: () => tick(),
-    takeover: () => tick({ force: true }),
+    takeover: ({ retry, sleep } = {}) => tick({ force: true, retry, sleep }),
     start() {
       tick();
       timer = setInterval(() => tick(), INTERVAL);
