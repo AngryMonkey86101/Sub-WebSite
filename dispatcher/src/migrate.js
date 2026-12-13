@@ -40,6 +40,11 @@ class MigrationError extends Error {}
 
 const NAMES = { zomro: 'Zomro', aeza: 'Aeza' };
 
+// Вывод SSH приходит двумя блоками (stdout, затем stderr). Сообщения Docker в конце
+// не должны вытеснять попытки переключения DuckDNS из журнала переезда.
+const logTail = (lines, count) => lines.filter((line, i) =>
+  i >= lines.length - count || /^(?:[⚠✓] )?DuckDNS .*попытка \d+\/\d+/.test(line));
+
 function createMigration({ config, keys, state, plannedState, clouds = {}, backups, monitor, orders, notify, run, lookup, now = () => Date.now(), wait = sleep, tcp = tcpOpen, out = console.log, cancel = null }) {
   const dir = join(config.dataDir, 'migration');
   const lockFile = join(config.dataDir, 'migration.lock');
@@ -144,7 +149,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       } catch {
         // не записалось — останется хотя бы сообщение
       }
-      const tail = lines.filter((l) => !/^ {4}/.test(l)).slice(-6).join('\n');
+      const tail = logTail(lines.filter((l) => !/^ {4}/.test(l)), 6).join('\n');
       const more = lines.some((l) => /^ {4}/.test(l)) ? `\nСостояние контейнеров и журналы — в ${file} на диспетчере` : '';
       throw new MigrationError(`${what}: ${res.timedOut ? 'не уложилось во время' : `код ${res.code}`}${tail ? `\n${tail}` : ''}${more}`);
     }
@@ -185,7 +190,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
     const caddy = sealed.files['caddy.tar.gz.age'] ? `--caddy ${WORK}/caddy.tar.gz.age ` : '';
     beforeRun();
     const output = await root(server, `NO_COLOR=1 bash /root/sub-website/server/scripts/restore.sh ${mode} --key-file ${WORK}/key ${caddy}${WORK}/backup.tar.gz.age; code=$?; rm -rf ${WORK}; exit $code`, `restore.sh ${mode}`, { timeoutMs: 45 * MIN });
-    for (const line of output.split('\n').filter((l) => /✓|⚠|✗|▶/.test(l)).slice(-12)) say(`  ${line.trim()}`);
+    for (const line of logTail(output.split('\n').filter((l) => /✓|⚠|✗|▶/.test(l)), 12)) say(`  ${line.trim()}`);
     return output;
   }
 
