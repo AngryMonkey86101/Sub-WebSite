@@ -1,5 +1,5 @@
 import {
-  appendFileSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync,
+  appendFileSync, closeSync, constants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync,
   readFileSync, readdirSync, readSync, renameSync, statSync, unlinkSync, writeFileSync
 } from 'node:fs';
 import { join } from 'node:path';
@@ -9,6 +9,19 @@ const directory = (dataDir) => join(dataDir, 'migration', 'history');
 const pathFor = (dataDir, id) => join(directory(dataDir), `migrate-${id}.log`);
 const current = (dataDir) => join(dataDir, 'migrate.log');
 const failure = (dataDir) => join(dataDir, 'migration', 'last-failure.log');
+
+function prepareDirectory(dataDir) {
+  const dir = directory(dataDir);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform === 'win32') return;
+  // mkdir не меняет права существующего каталога. Не переходим по символьной ссылке.
+  const fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    if ((fstatSync(fd).mode & 0o777) !== 0o700) fchmodSync(fd, 0o700);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 // Имена задаёт только диспетчер. Не читаем и не удаляем посторонние файлы и ссылки.
 function logIds(dataDir) {
@@ -144,7 +157,7 @@ function createMigrationLog(config, now = Date.now, warn = console.error) {
     id = null;
     warned = false;
     safe(() => {
-      mkdirSync(directory(dataDir), { recursive: true, mode: 0o700 });
+      prepareDirectory(dataDir);
       const ids = logIds(dataDir);
       if (ids.includes(previousId)) {
         id = previousId;

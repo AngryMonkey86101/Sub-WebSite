@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,6 +31,7 @@ test('история: до 10 переездов на диске, запуск 1
   const f = fixture(t);
   assert.match((await f.cli()).text, /пока нет/);
   mkdirSync(f.dir, { recursive: true });
+  if (process.platform !== 'win32') chmodSync(f.dir, 0o755);
   const other = join(f.dir, 'notes.log');
   writeFileSync(other, 'чужой файл');
   const ids = [];
