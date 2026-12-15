@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 
 // Запуск программы (ssh, age, ssh-keygen) с таймаутом. stdout — Buffer: бэкап двоичный.
-function run(command, args, { input = null, timeoutMs = 120000, env = process.env } = {}) {
+function run(command, args, { input = null, timeoutMs = 120000, env = process.env, onLine } = {}) {
   return new Promise((resolve) => {
     let child;
     try {
@@ -19,6 +20,12 @@ function run(command, args, { input = null, timeoutMs = 120000, env = process.en
     }, timeoutMs);
     child.stdout.on('data', (chunk) => out.push(chunk));
     child.stderr.on('data', (chunk) => err.push(chunk));
+    // Только для текстовых команд. Не теряем часть строки на границе двух буферов.
+    if (onLine) {
+      for (const stream of ['stdout', 'stderr']) {
+        createInterface({ input: child[stream], crlfDelay: Infinity }).on('line', (line) => onLine(stream, line));
+      }
+    }
     child.on('error', (e) => {
       clearTimeout(timer);
       resolve({ code: -1, stdout: Buffer.alloc(0), stderr: e.message, missing: e.code === 'ENOENT' });

@@ -1,11 +1,12 @@
 import { mkdirSync, readFileSync, writeFileSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { tcpOpen } from './zomroTest.js';
 import { serverName } from './cloud.js';
 import { stopper, CancelledError } from './cancel.js';
 import { chooseTariff } from './tariffPick.js';
 import { rotationKey } from './plannedRotation.js';
+import { createMigrationLog } from './migrationLog.js';
 import { msk } from './schedule.js';
 
 // Переезд на новый сервер (docs/PLAN.md, раздел 15, этапы 5–7). Один и тот же порядок и для
@@ -45,13 +46,21 @@ const NAMES = { zomro: 'Zomro', aeza: 'Aeza' };
 const logTail = (lines, count) => lines.filter((line, i) =>
   i >= lines.length - count || /^(?:[⚠✓] )?DuckDNS .*попытка \d+\/\d+/.test(line));
 
-function createMigration({ config, keys, state, plannedState, clouds = {}, backups, monitor, orders, notify, run, lookup, now = () => Date.now(), wait = sleep, tcp = tcpOpen, out = console.log, cancel = null }) {
+function createMigration({ config, keys, state, plannedState, clouds = {}, backups, monitor, orders, notify: send, run, lookup, now = () => Date.now(), wait = sleep, tcp = tcpOpen, out = console.log, cancel = null, journal = createMigrationLog(config, now) }) {
   const dir = join(config.dataDir, 'migration');
   const lockFile = join(config.dataDir, 'migration.lock');
   const knownRoot = join(dir, 'known_hosts_root');
   const started = now();
   const elapsed = () => `${Math.max(1, Math.round((now() - started) / MIN))} мин`;
-  const say = (line) => out(`[${new Date(now()).toISOString().slice(11, 16)} UTC] ${line}`);
+  const display = (line) => out(`[${new Date(now()).toISOString().slice(11, 16)} UTC] ${journal.redact(line)}`);
+  const say = (line) => {
+    journal.write(line);
+    display(line);
+  };
+  const notify = (text) => {
+    journal.write(text);
+    return send(journal.redact(text));
+  };
 
   // --- одновременно — только один переезд ---
   function lock() {
@@ -72,14 +81,15 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
 
   // ход переезда — для migrate-status и меню
   function phase(name, extra = {}) {
+    journal.write(`Этап ${name}${extra.serverId ? `, VPS ${extra.serverId}` : ''}${extra.ip ? `, IP ${extra.ip}` : ''}`);
     const current = state.get('migration') ?? {};
     state.set('migration', { ...current, ...extra, phase: name, updatedAt: now() });
     touch();
   }
 
   // --- новый сервер: root по паролю, заданному при заказе ---
-  function rootSsh(server, script, { input = null, timeoutMs = 10 * MIN } = {}) {
-    return run('sshpass', [
+  function rootSsh(server, script, { input = null, timeoutMs = 10 * MIN, what = 'удаление временного ключа диспетчера' } = {}) {
+    return journal.ssh(what, server, (onLine) => run('sshpass', [
       '-e', 'ssh', '-F', '/dev/null',
       '-o', 'StrictHostKeyChecking=accept-new',
       '-o', `UserKnownHostsFile=${knownRoot}`,
@@ -87,7 +97,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       '-o', 'ConnectTimeout=20',
       '-o', 'ServerAliveInterval=15',
       `root@${server.ip}`, script
-    ], { env: { ...process.env, SSHPASS: server.password }, input, timeoutMs });
+    ], { env: { ...process.env, SSHPASS: server.password }, input, timeoutMs, onLine }));
   }
 
   // ssh упал, не дойдя до команды: сервер не принял соединение. У нового сервера так бывает в первые
@@ -127,9 +137,12 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
   async function settle(server, deadline) {
     const check = 'if command -v cloud-init >/dev/null 2>&1; then timeout 900 cloud-init status --wait >/dev/null 2>&1 || true; fi; uptime';
     for (;;) {
-      const res = await rootSsh(server, check, { timeoutMs: 16 * MIN });
+      const res = await rootSsh(server, check, { timeoutMs: 16 * MIN, what: 'проверка готовности SSH' });
       if (res.code === 0) return;
-      if (now() >= deadline) throw new MigrationError(`на новом сервере ${server.ip} SSH так и не заработал (${res.timedOut ? 'не уложилось во время' : why(res)})`);
+      if (now() >= deadline) {
+        journal.failed();
+        throw new MigrationError(`на новом сервере ${server.ip} SSH так и не заработал (${res.timedOut ? 'не уложилось во время' : why(res)})`);
+      }
       say(`  SSH ${server.ip} ещё не готов (${res.timedOut ? 'не уложилось во время' : why(res)}) — жду`);
       touch();
       await waitPort(server, deadline);
@@ -137,18 +150,13 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
   }
 
   async function root(server, script, what, options) {
-    const res = await rootSshRetry(server, script, options);
+    const res = await rootSshRetry(server, script, { ...options, what });
     if (res.code !== 0) {
-      const lines = `${res.stdout}\n${res.stderr}`.split('\n').map((l) => l.trimEnd()).filter(Boolean);
-      // Весь вывод — в файл на диспетчере: новый сервер при откате удаляется, а с ним и причина.
+      journal.failed();
+      const lines = journal.redact(`${res.stdout}\n${res.stderr}`).split('\n').map((l) => l.trimEnd()).filter(Boolean);
       // В сообщение — последние строки без отступа в 4 пробела: так restore.sh печатает состояние
       // контейнеров и их журналы, а сама ошибка docker и «✗ Остановка…» — без отступа.
       const file = join(dir, 'last-failure.log');
-      try {
-        writeFileSync(file, `${new Date(now()).toISOString()} ${what} на ${server.ip}: код ${res.code}${res.timedOut ? ' (не уложилось во время)' : ''}\n${lines.join('\n')}\n`, { mode: 0o600 });
-      } catch {
-        // не записалось — останется хотя бы сообщение
-      }
       const tail = logTail(lines.filter((l) => !/^ {4}/.test(l)), 6).join('\n');
       const more = lines.some((l) => /^ {4}/.test(l)) ? `\nСостояние контейнеров и журналы — в ${file} на диспетчере` : '';
       throw new MigrationError(`${what}: ${res.timedOut ? 'не уложилось во время' : `код ${res.code}`}${tail ? `\n${tail}` : ''}${more}`);
@@ -190,7 +198,8 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
     const caddy = sealed.files['caddy.tar.gz.age'] ? `--caddy ${WORK}/caddy.tar.gz.age ` : '';
     beforeRun();
     const output = await root(server, `NO_COLOR=1 bash /root/sub-website/server/scripts/restore.sh ${mode} --key-file ${WORK}/key ${caddy}${WORK}/backup.tar.gz.age; code=$?; rm -rf ${WORK}; exit $code`, `restore.sh ${mode}`, { timeoutMs: 45 * MIN });
-    for (const line of logTail(output.split('\n').filter((l) => /✓|⚠|✗|▶/.test(l)), 12)) say(`  ${line.trim()}`);
+    // Полный вывод уже в журнале SSH. В консоль — короткая сводка.
+    for (const line of logTail(journal.redact(output).split('\n').filter((l) => /✓|⚠|✗|▶/.test(l)), 12)) display(`  ${line.trim()}`);
     return output;
   }
 
@@ -215,7 +224,8 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
   async function resolves(host = config.portalHost) {
     try {
       return (await lookup(host)).address;
-    } catch {
+    } catch (err) {
+      journal.write(`DNS ${host} — ${err.code ?? err.message}`);
       return null;
     }
   }
@@ -273,7 +283,9 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           orders.track(wanted, tracking);
           submitted = wanted;
         }
+        journal.write(`Заказ ${wanted} — ${NAMES[name]}, тариф ${extra.product ?? extra.pricelist ?? settings.product ?? settings.pricelist}, дата-центр ${settings.datacenter ?? 'по тарифу'}`);
         ordered = await cloud.order({ name: wanted, ...extra });
+        journal.hide(ordered.password);
         orders.track(ordered.name, tracking);
         if (submitted && submitted !== ordered.name) orders.done(submitted);
         phase('building', { server: ordered.name, provider: name });
@@ -292,6 +304,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         phase('ssh', { serverId: server.id, ip: server.ip });
         const sshDeadline = now() + settings.sshTimeout;
         while (!(await tcp(server.ip, 22))) {
+          journal.write(`SSH ${server.ip} — порт 22 ещё не открыт`);
           if (now() >= sshDeadline) throw new MigrationError(`на новом сервере ${server.ip} не открылся SSH за ${Math.round(settings.sshTimeout / MIN)} мин`);
           stop();
           touch();
@@ -300,6 +313,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         await settle(server, Math.max(sshDeadline, now() + 10 * MIN));
         return server;
       } catch (err) {
+        if (err.status || err.code) journal.write(`${NAMES[name]} — ${err.status ? `HTTP ${err.status}` : err.code}`);
         errors.push(`${NAMES[name]}: ${err.message}`);
         say(`✗ ${NAMES[name]}: ${err.message}`);
         if (submitted && !ordered) {
@@ -362,14 +376,21 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         }
         job = pending;
       }
-      state.set('migration', { phase: 'start', reason, startedAt: started, updatedAt: now(), error: null, ...(job?.server ? { server: job.server.name, provider: job.server.provider, ip: job.server.ip } : {}) });
+      const stage = planned ? ` — ${planned.stage === 'prepare' ? 'подготовка' : 'переключение'} на ${msk(planned.at)}` : '';
+      const logId = journal.start(`Переезд ${reason}${stage}`, job?.logId);
+      if (job) job = { ...job, logId };
+      state.set('migration', { phase: 'start', reason, logId, startedAt: started, updatedAt: now(), error: null, ...(job?.server ? { server: job.server.name, provider: job.server.provider, ip: job.server.ip } : {}) });
       const latest = backups.latest();
+      if (latest) journal.write(`Бэкап — ${basename(latest.file)}, ${latest.size} байт`);
       if (!latest && !finishPlanned) throw new MigrationError('На диспетчере нет ни одного бэкапа — переезжать не с чего');
       const oldIp = await resolves();
       let oldServer = null;
       for (const name of providerList()) {
         if (oldServer || !oldIp) break;
-        const found = (await clouds[name].servers().catch(() => [])).find((x) => x.ip === oldIp);
+        const found = (await clouds[name].servers().catch((err) => {
+          journal.write(`${NAMES[name]} — не удалось получить список VPS: ${err.message}`);
+          return [];
+        })).find((x) => x.ip === oldIp);
         if (found) oldServer = { ...found, provider: name };
       }
       const probe = await monitor.probeServer();
@@ -408,6 +429,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       if (finishPlanned) savePlan({ freezeStarted: true });
       let final = null;
       for (const [how, options] of [['напрямую', {}], ['через новый сервер', { proxy: viaNew(server) }]]) {
+        journal.write(`Пробую заморозить старый сервер — ${how}`);
         if (finishPlanned) freezeAttempts.push(options);
         try {
           final = await backups.freeze(options);
@@ -461,7 +483,9 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       let reachable = false;
       for (;;) {
         seen = await monitor.probeServer();
-        reachable = seen.ok && seen.ip === server.ip && (!finishPlanned || (await resolves(names[2])) === server.ip);
+        const vpnIp = finishPlanned && seen.ok && seen.ip === server.ip ? await resolves(names[2]) : null;
+        journal.write(`Проверка из РФ — ${config.portalHost} → ${seen.ip ?? '?'}, ${seen.ok ? 'портал отвечает' : seen.reason ?? 'нет ответа'}${finishPlanned ? `, ${names[2]} → ${vpnIp ?? '?'}` : ''}, ожидается ${server.ip}`);
+        reachable = seen.ok && seen.ip === server.ip && (!finishPlanned || vpnIp === server.ip);
         if (reachable || now() >= verifyDeadline) break;
         await wait(30000);
       }
@@ -491,8 +515,9 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       await notify(`✅ Переезд ${reason} закончен за ${elapsed()}: ${config.portalHost} → ${server.ip} (${server.name}).${reachable ? '' : ' ⚠️ Из РФ новый сервер пока не виден — проверьте через 15 минут.'} Семье: выключить и включить VPN. ${oldNote}`);
       return { ok: true, server, reachable };
     } catch (err) {
+      journal.failed();
       if (planned && !job) throw err;
-      const message = err.message;
+      const message = journal.redact(err.message);
       say(`✗ ${message}`);
       state.set('migration', { ...(state.get('migration') ?? {}), phase: 'failed', error: message, updatedAt: now() });
       if (namesMoved) {
@@ -540,6 +565,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       await notify(`⚠️ Переезд ${reason} не удался: ${message}. ${restoredOld ? 'Старый сервер снова работает.' : unfreezeError ? 'Старый сервер требует проверки.' : 'Старый сервер не трогали.'}`);
       throw err;
     } finally {
+      journal.stop();
       unlock();
     }
   }

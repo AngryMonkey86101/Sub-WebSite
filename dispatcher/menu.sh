@@ -279,6 +279,16 @@ watch_migration() {
 
 migration_running() { compose exec -T dispatcher test -f /data/migration.lock >/dev/null 2>&1; }
 
+screen_migration_logs() {
+  local n
+  header 'Журналы последних 10 переездов'
+  cli migrate-logs || { pause; return; }
+  n=$(ask 'Номер журнала (1 — самый новый, 0 — назад):')
+  [ "$n" = 0 ] && return
+  cli migrate-logs "$n"
+  pause
+}
+
 screen_migrate() {
   header 'Переезд сейчас'
   if migration_running; then
@@ -318,19 +328,20 @@ screen_migrate() {
   local first=$i
   for title in "${titles[@]}"; do printf '  %s%d%s — только %s\n' "$B" "$i" "$R" "$title"; i=$((i + 1)); done
   printf '  %s0%s — назад\n' "$B" "$R"
-  local n args=''
+  local n provider='' args=()
   n=$(ask 'Хостер:')
   [ "$n" = 0 ] && return
   if [ "${#names[@]}" -gt 1 ] && [ "$n" = 1 ]; then
-    args=''
+    args=()
   elif [ "$n" -ge "$first" ] 2>/dev/null && [ "$n" -lt "$i" ]; then
-    args="--provider ${names[$((n - first))]}"
+    provider=${names[$((n - first))]}
+    args=(--provider "$provider")
   else
     return
   fi
-  printf '\nНачать переезд%s? 1 — да, 0 — нет\n' "$([ -n "$args" ] && echo " (только ${args#--provider })" || echo ' (по очереди)')"
+  printf '\nНачать переезд%s? 1 — да, 0 — нет\n' "$([ -n "$provider" ] && echo " (только $provider)" || echo ' (по очереди)')"
   [ "$(ask)" = 1 ] || return
-  compose exec -d dispatcher sh -c "node src/cli.js migrate --yes $args > /data/migrate.log 2>&1" \
+  compose exec -d dispatcher node src/cli.js migrate --yes "${args[@]}" \
     || { printf '%sПереезд не запустился%s\n' "$RD" "$R"; pause; return; }
   sleep 3
   printf '%s✓ Переезд запущен в фоне.%s Итог придёт в Telegram; ход — здесь, в пункте 7.\n' "$G" "$R"
@@ -661,6 +672,7 @@ main_menu() {
     printf '  %s13%s — Аварийный переезд: включить, выключить, через сколько минут\n' "$B" "$R"
     printf '  %s14%s — Обновить портал на сервере VPN\n' "$B" "$R"
     printf '  %s15%s — Перезапустить диспетчер\n' "$B" "$R"
+    printf '  %s16%s — Журналы последних 10 переездов\n' "$B" "$R"
     printf '  %s0%s — Выход\n' "$B" "$R"
     case "$(ask)" in
       1) screen_status ;;
@@ -678,6 +690,7 @@ main_menu() {
       13) screen_emergency ;;
       14) screen_portal_update ;;
       15) screen_restart ;;
+      16) screen_migration_logs ;;
       0) clear 2>/dev/null || true; exit 0 ;;
       *) ;;
     esac
