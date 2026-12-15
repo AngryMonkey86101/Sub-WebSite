@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -160,6 +160,27 @@ async function scheduled(name, options = {}) {
   return { ...w, at, finish };
 }
 
+function history(w) {
+  const dir = join(w.dataDir, 'migration', 'history');
+  const files = readdirSync(dir);
+  assert.equal(files.length, 1);
+  return readFileSync(join(dir, files[0]), 'utf8');
+}
+
+test('история: при аварийном переезде остаются полный вывод до удаления VPS и результат отката', async () => {
+  const w = await world('history-rollback', { fakeAge: true, failAt: 'finish5' });
+  await assert.rejects(w.migration.migrate({ reason: 'аварийный', automatic: true }), /5\/7/);
+  const log = history(w);
+  assert.match(log, /Переезд аварийный/);
+  assert.match(log, /Сервер подготовлен\.[\s\S]*SSH stderr[\s\S]*строка журнала 1\n[\s\S]*строка журнала 15\n/);
+  assert.match(log, /Старый сервер разморожен[\s\S]*Новый сервер .* удалён/);
+  assert.equal(readFileSync(join(w.dataDir, 'migration', 'last-failure.log'), 'utf8'), log);
+  writeFileSync(join(w.dataDir, 'migration.lock'), '{}');
+  await assert.rejects(w.createWorker().migrate(), /уже идёт/);
+  assert.equal(history(w), log);
+  assert.equal(readFileSync(join(w.dataDir, 'migrate.log'), 'utf8'), log);
+});
+
 test('расписание: отдельная подготовка, затем перенос на тот же VPS после ожидания', async () => {
   const w = await scheduled('scheduled-ready');
   const job = w.plannedState.get('job');
@@ -174,6 +195,10 @@ test('расписание: отдельная подготовка, затем 
   assert.equal(w.log.orders.length, 1);
   assert.equal(w.log.freezes.length, 1);
   assert.equal(w.plannedState.get('job').phase, 'done');
+  const log = history(w);
+  assert.match(log, /по расписанию — подготовка[\s\S]*Docker version 27[\s\S]*Сервер подготовлен\./);
+  assert.match(log, /по расписанию — переключение[\s\S]*DNS_NAMES proxyizi.duckdns.org[\s\S]*Переезд по расписанию закончен/);
+  assert.doesNotMatch(log, /RootPassw0rdFromOrder123|AGE-SECRET|CADDY-CERTS/);
   assert.equal(w.state.get('rotation').server.id, '7300001');
   assert.deepEqual(w.orders.list().map(({ id, purpose }) => [id, purpose]), [['7269056', 'old']]);
 });
@@ -300,7 +325,10 @@ test('переезд: из РФ старый сервер закрыт — за�
   await w.migration.migrate({ reason: 'аварийно' });
   assert.equal(w.log.freezes.length, 2);
   assert.match(w.log.freezes[1].proxy, /^ssh .* -W %h:%p root@203\.0\.113\.9$/);
-  assert.match(w.log.freezes[1].proxy, /-i \S+\/ssh\/id_ed25519/, 'ключом диспетчера');
+  assert.match(w.log.freezes[1].proxy, /-i \S+[\\/]ssh[\\/]id_ed25519/, 'ключом диспетчера');
+  const log = history(w);
+  assert.match(log, /заморозить старый сервер — напрямую[\s\S]*заморозить старый сервер — через новый сервер/);
+  assert.doesNotMatch(log, /id_ed25519|known_hosts_root|RootPassw0rdFromOrder123/);
   assert.ok(uploads(w.log).some(([n]) => n === 'caddy.tar.gz.age'), 'сертификаты со старого — через новый сервер');
 });
 

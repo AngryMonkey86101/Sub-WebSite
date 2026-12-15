@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { msk, schedule } from './schedule.js';
+import { migrationEvent } from './migrationLog.js';
 
 const rotationAnchor = (state) => state.get('rotation')?.lastAt ?? state.get('startedAt');
 
@@ -58,6 +59,7 @@ function createPlannedRotation({ config, state, storage, orders, start, notify, 
       else {
         const phase = job.freezeStarted ? 'needs-check' : 'failed';
         storage.set('job', { ...job, phase, error: 'процесс прервался' });
+        migrationEvent(config, now, job.logId, '✗ Плановая смена прервалась', true);
         await notify(`⚠️ Плановая смена прервалась.${job.freezeStarted ? ' Проверьте старый и новый VPS и записи DNS. Оба VPS сохранены.' : ' Старый сервер продолжает работать. Следующая попытка — по расписанию.'}`);
       }
       return;
@@ -71,6 +73,7 @@ function createPlannedRotation({ config, state, storage, orders, start, notify, 
         orders.done(name);
         storage.set('job', { ...job, phase: 'cancelled' });
         const reason = expired ? 'истекло время ожидания переключения' : 'расписание, хостер или рабочий сервер изменились';
+        migrationEvent(config, now, job.logId, `Плановая смена отменена — ${reason}. ${serving ? 'VPS уже используется и сохранён.' : 'VPS поставлен в очередь на удаление.'}`);
         await notify(`ℹ️ Плановая смена отменена: ${reason}. ${serving ? 'VPS уже используется и сохранён.' : 'Подготовленный VPS поставлен в очередь на удаление.'}`);
       } else if (result?.status === 'up' && now() >= job.at) {
         launch('finish', job);

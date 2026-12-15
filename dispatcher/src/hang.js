@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync, statSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { migrationEvent } from './migrationLog.js';
 
 // Зависания диспетчера (просьба 25.11.2026: аварийный переезд после отказа Zomro так и не
 // записал итог и держал замок — новый переезд не начинался 8 часов).
@@ -32,6 +33,7 @@ function abandonMigration({ config, state, now = () => Date.now() }, reason) {
   const m = state.get('migration') ?? {};
   rmSync(lockPath(config), { force: true });
   state.set('migration', { ...m, phase: 'failed', error: reason, updatedAt: now() });
+  migrationEvent(config, now, m.logId, `✗ Переезд ${reason}`, true);
   return { was: m.phase ?? null, server: m.server ?? null, frozenRisk: ['freeze', 'finish', 'verify'].includes(m.phase) };
 }
 

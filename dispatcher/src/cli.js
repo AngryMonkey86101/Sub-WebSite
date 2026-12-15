@@ -4,7 +4,9 @@ import { zomroTest } from './zomroTest.js';
 import { msk, span, ago, lastMove } from './schedule.js';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { abandonMigration } from './hang.js';
+import { showMigrationLogs } from './migrationLog.js';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 // Команды диспетчера: docker compose exec dispatcher node src/cli.js <команда>
 
@@ -46,6 +48,7 @@ const HELP = `Команды:
               хостера, иначе по очереди CLOUD_ORDER, включая хостеров «по запросу») (заказ, сборка, перенос) — часы; запускать
               в фоне (меню, пункт «Переезд сейчас»)
   migrate-status  как идёт или чем закончился последний переезд
+  migrate-logs [N]  последние 10 переездов или полный журнал по номеру (1 — самый новый)
   migrate-abandon  после перезапуска диспетчера: прерванный переезд — снять его замок и записать
               «не удался» (меню, «Перезапустить диспетчер»). Заказанный сервер — в учёте заказов
   root-password [ИМЯ]  пароль root сервера, созданного диспетчером (по умолчанию — текущего)
@@ -138,6 +141,8 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
     out(HELP);
     return 0;
   }
+  // Журналы доступны и при ошибке настроек или отсутствии ключей.
+  if (command === 'migrate-logs') return showMigrationLogs(env.DATA_DIR?.trim() || '/data', argv[1], out);
   const config = loadConfig(env);
   const d = await createDispatcher({ config, ...deps });
   // хостер для команды: --provider ИМЯ, иначе первый по CLOUD_ORDER
@@ -582,7 +587,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
   }
 }
 
-const isMain = import.meta.url === `file://${process.argv[1]}`;
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   try {
     process.exitCode = await main(process.argv.slice(2));

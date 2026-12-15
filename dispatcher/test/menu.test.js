@@ -86,6 +86,8 @@ case "$*" in
   *" src/cli.js tariff --provider "*) echo "Тариф: из .env ($*)" ;;
   *" src/cli.js tariffs --provider "*) echo "Тарифы ($*)" ;;
   *" src/cli.js migrate-status") echo "Переездов ещё не было" ;;
+  *" src/cli.js migrate-logs") echo "1. Переезд по команде" ;;
+  *" src/cli.js migrate-logs 1") echo "SSH stderr — ошибка сборки" ;;
   *" src/cli.js last-move") [ -z "\${NO_LAST:-}" ] && echo "Последний переезд: 2 д 5 ч назад (23.11 04:12 МСК, 45.91.201.98)" ;;
   *" src/cli.js portal-version") echo "Версия портала на m2pr7x.duckdns.org: abc1234 Портал: прежняя" ;;
   *"tail -n 40 -F /data/portal-update.log") echo "✓ Портал обновлён: abc1234 → def5678" ;;
@@ -145,6 +147,13 @@ test('menu.sh: смена тарифа — дата-центр, тариф по 
   assert.equal(t.env(), before);
 });
 
+test('menu.sh: журнал переезда открывается по номеру без запуска нового VPS', () => {
+  const res = setup('migration-history').run('16\n1\n\n0\n');
+  assert.equal(res.status, 0, res.err);
+  assert.match(res.out, /Журналы последних 10 переездов[\s\S]*1\. Переезд по команде[\s\S]*ошибка сборки/);
+  assert.ok(!res.calls.some((c) => c.includes('migrate --yes')));
+});
+
 test('menu.sh: переезд сейчас — в фоне, с ходом из лога; идёт — второй не запустить', () => {
   const t = setup('migrate');
   // передумали — ничего не запущено
@@ -154,7 +163,7 @@ test('menu.sh: переезд сейчас — в фоне, с ходом из �
   assert.ok(!res.calls.some((c) => /migrate --yes/.test(c)));
   // начать (один хостер): в фоне (exec -d), вывод — в /data/migrate.log, затем ход переезда
   res = t.run('7\n1\n1\n\n0\n');
-  assert.ok(res.calls.includes('compose --ansi never exec -d dispatcher sh -c node src/cli.js migrate --yes --provider zomro > /data/migrate.log 2>&1'), res.calls.join('\n'));
+  assert.ok(res.calls.includes('compose --ansi never exec -d dispatcher node src/cli.js migrate --yes --provider zomro'), res.calls.join('\n'));
   assert.match(res.out, /✓ Переезд запущен в фоне[\s\S]*Заказан family-vpn-20261114-0900/);
   // уже идёт — смотреть или отменить ожидание сборки
   res = t.run('7\n1\n0\n', { RUNNING: '1' });
@@ -168,9 +177,10 @@ test('menu.sh: переезд сейчас — в фоне, с ходом из �
   const both = { AEZA_ON: '1', AEZA_POS: '2' };
   res = t.run('7\n1\n1\n\n0\n', both);
   assert.match(res.out, /1 — по очереди: Zomro → Aeza[\s\S]*2 — только Zomro[\s\S]*3 — только Aeza/);
-  assert.ok(res.calls.includes('compose --ansi never exec -d dispatcher sh -c node src/cli.js migrate --yes  > /data/migrate.log 2>&1'), 'по очереди — без --provider');
+  assert.ok(res.calls.includes('compose --ansi never exec -d dispatcher node src/cli.js migrate --yes'), 'по очереди — без --provider');
   res = t.run('7\n3\n1\n\n0\n', both);
-  assert.ok(res.calls.includes('compose --ansi never exec -d dispatcher sh -c node src/cli.js migrate --yes --provider aeza > /data/migrate.log 2>&1'));
+  assert.ok(res.calls.includes('compose --ansi never exec -d dispatcher node src/cli.js migrate --yes --provider aeza'));
+  assert.ok(!res.calls.some((c) => c.includes('> /data/migrate.log')));
 });
 
 test('menu.sh: время и период переезда — проверка ввода, запись в .env, перезапуск', () => {
