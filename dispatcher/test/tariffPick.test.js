@@ -24,12 +24,12 @@ function cloudWith(cannot, { noImage = [], fail = false } = {}) {
   };
 }
 
-test('тариф: выбранный можно заказать — он, без лишних проверок и без смены образа', async () => {
+test('тариф: выбранный можно заказать — используем проверенный образ даже без смены тарифа', async () => {
   const cloud = cloudWith([]);
   const r = await chooseTariff({ provider: 'zomro', cloud, settings });
   assert.equal(r.changed, false);
   assert.equal(r.tariff.pricelist, '7864');
-  assert.equal(r.os, null, 'образ — из настроек, как раньше');
+  assert.equal(r.os, 'os-7864');
   assert.deepEqual(cloud.checked, ['7864']);
 });
 
@@ -63,6 +63,16 @@ test('тариф: образ ОС в форме неизвестен — год�
   r = await chooseTariff({ provider: 'zomro', cloud: cloudWith([], { fail: true }), settings });
   assert.equal(r.changed, false);
   assert.match(r.warning, /тарифы не проверены \(Zomro недоступна \(ETIMEDOUT\)\) — заказываю выбранный/);
+});
+
+test('тариф: при временной ошибке Zomro не выбираем более дорогой тариф', async () => {
+  for (const method of ['tariffs', 'check']) {
+    const cloud = cloudWith([]);
+    let calls = 0;
+    cloud[method] = async () => { calls++; throw Object.assign(new Error('EAI_AGAIN'), { temporary: true }); };
+    await assert.rejects(chooseTariff({ provider: 'zomro', cloud, settings }), /EAI_AGAIN/);
+    assert.equal(calls, 1);
+  }
 });
 
 test('тариф Aeza: выбранный продукт распродан — следующий в той же локации', async () => {

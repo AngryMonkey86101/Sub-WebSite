@@ -67,13 +67,17 @@ async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', f
   const cloud = {
     servers: async () => [oldServer, ...(ordered ? [{ id: '7300001', name: ordered.name, ip: NEW_IP, status: 'active', ours: true }] : [])],
     balance: async () => ({ amount: 3.2, currency: 'EUR' }),
-    order: async (options = {}) => {
+    order: async (options = {}, beforeSubmit) => {
+      beforeSubmit?.(options.name, { pricelist: options.pricelist ?? config.zomro.pricelist, datacenter: config.zomro.datacenter });
       log.orders.push(options);
       ordered = { name: 'family-vpn-20261114-0900', password: 'RootPassw0rdFromOrder123' };
       if (failAt === 'order') throw new Error('ответ хостера потерян');
+      if (failAt === 'rejected') throw Object.assign(new Error('нет мест'), { rejected: true });
       return ordered;
     },
-    waitFor: async (n) => {
+    waitFor: async (n, { onFound }) => {
+      if (failAt === 'unconfirmed') throw Object.assign(new Error('заказ не найден'), { unconfirmed: true });
+      onFound?.({ id: '7300001', status: 'building' });
       if (failAt === 'build') throw new Error(`Сервер ${n} не стал активным за 90 мин`);
       return { id: '7300001', name: n, ip: NEW_IP, status: 'active', ours: true };
     },
@@ -215,6 +219,22 @@ test('расписание: при потерянном ответе хосте�
   assert.equal(w.plannedState.get('job').phase, 'failed');
 });
 
+test('переезд: при неизвестном результате повторный запуск не создаёт второй оплаченный VPS', async () => {
+  for (const automatic of [false, true]) {
+    const w = await world(`unknown-${automatic}`, { fakeAge: true, failAt: automatic ? 'order' : 'unconfirmed' });
+    await assert.rejects(w.createWorker().migrate({ automatic }), /итог заказа.*неизвестен/);
+    assert.equal(w.orders.list()[0].purpose, 'pending');
+    assert.ok(!JSON.stringify(w.orders.list()).includes('RootPassw0rd'));
+    await assert.rejects(w.createWorker().migrate({ automatic }), /Повторный заказ остановлен/);
+    assert.equal(w.log.orders.length, 1);
+    assert.equal(w.log.freezes.length, 0);
+    assert.deepEqual(w.log.removed, []);
+  }
+  const rejected = await world('order-refused', { fakeAge: true, failAt: 'rejected' });
+  await assert.rejects(rejected.createWorker().migrate(), /нет мест/);
+  assert.deepEqual(rejected.orders.list(), []);
+});
+
 test('расписание: сбой финального архива приводит к разморозке, переключение не запускается', async () => {
   const w = await scheduled('scheduled-freeze-failure', { freeze: 'none' });
   await assert.rejects(w.finish(), /не замораживается/);
@@ -293,12 +313,12 @@ test('переезд: плановый — заказ, подготовка, з�
   assert.match(w.log.notes.at(-1), /✅ Переезд по команде закончен[\s\S]*proxyizi\.duckdns\.org → 203\.0\.113\.9[\s\S]*vless-2 \(id 7269056\) создан не диспетчером — удалите его сами[\s\S]*remove 7269056 --yes --foreign/);
 });
 
-test('переезд: выбранный тариф распродан — заказ следующего по цене в том же дата-центре; распродано всё — заказа нет', { skip: !HAS_TOOLS && 'нет age' }, async () => {
-  let w = await world('tariff-ok', { soldout: [] });
+test('переезд: выбранный тариф распродан — заказ следующего по цене в том же дата-центре; распродано всё — заказа нет', async () => {
+  let w = await world('tariff-ok', { soldout: [], fakeAge: true });
   await w.migration.migrate();
-  assert.deepEqual(Object.keys(w.log.orders[0]), ['name'], 'выбранный можно — заказ как раньше');
+  assert.equal(w.log.orders[0].os, 'os-7864');
 
-  w = await world('tariff-next', { soldout: [w.config.zomro.pricelist] });
+  w = await world('tariff-next', { soldout: [w.config.zomro.pricelist], fakeAge: true });
   const r = await w.migration.migrate();
   assert.equal(r.ok, true, w.log.out.join('\n'));
   assert.equal(w.log.orders[0].pricelist, '8100');
@@ -306,7 +326,7 @@ test('переезд: выбранный тариф распродан — за�
   assert.ok(w.log.out.some((l) => /Выбранный тариф у Zomro сейчас заказать нельзя \(T\d+ \(0\.36 EUR за день\) — распродан\) — заказываю T8100 \(0\.4 EUR за день\)/.test(l)), w.log.out.join('\n'));
   assert.ok(w.log.notes.some((n) => /ℹ️ Тариф у Zomro сейчас заказать нельзя[\s\S]*беру T8100, 0\.4 EUR за день/.test(n)));
 
-  w = await world('tariff-none', { soldout: [w.config.zomro.pricelist, '8100', '7920'] });
+  w = await world('tariff-none', { soldout: [w.config.zomro.pricelist, '8100', '7920'], fakeAge: true });
   await assert.rejects(w.migration.migrate(), /ни один хостер не дал сервер — Zomro: в дата-центре Netherlands-3 сейчас нельзя заказать ни один тариф/);
   assert.equal(w.log.orders.length, 0, 'ничего не заказано — деньги и 90 минут не потрачены');
 });

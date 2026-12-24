@@ -15,6 +15,8 @@ import { join } from 'node:path';
 const USER = 'user@example.com';
 const PASSWORD = 'Zomro-Pa55';
 const v = (x) => ({ $: String(x) });
+const ipOptions = { $name: 'addon_7926', val: [{ $key: '320', $: 'IPv6' }, { $key: '321', $: 'IPv4' }] };
+const renewal = { $name: 'autoprolong', val: [{ $msg: 'yes', $key: 'null', $: 'Отключено' }, { $key: '-50', $: '0.3051 EUR за день' }] };
 
 // hidden — заказанные серверы пока не видны в списке (Zomro ещё обрабатывает заказ)
 // busyWhileCreating — как живая Zomro: пока сервер собирается, удаление — «Услуга не активна»
@@ -62,7 +64,7 @@ function fakeZomro({ activateAfter = 2, deleteFails = false, balance = '4.1502 E
           const images = p.get('datacenter') === '19'
             ? [['11111111-2222-4333-8444-555555555555', 'Ubuntu 24.04 x64'], ['66666666-7777-4888-8999-000000000000', 'Debian 12']]
             : [['2140c514-fa2b-4b38-90e4-f9ff394245d1', 'Ubuntu 24.04 x64']];
-          return reply({ slist: [{ $name: 'instances_os', val: images.map(([key, name]) => ({ $key: key, $: name })) }] });
+          return reply({ slist: [ipOptions, renewal, { $name: 'instances_os', val: images.map(([key, name]) => ({ $key: key, $: name })) }] });
         }
         orders.push(Object.fromEntries(p));
         if (p.get('sok') === 'ok') servers.push({ id: String(next++), servername: p.get('servername'), ip: '', instance_status: 'creating', pricelist_id: p.get('pricelist'), datacenter: p.get('datacenter'), orderedAt: polls });
@@ -131,6 +133,7 @@ test('Zomro: список, баланс, заказ посуточно, ожид
     { pricelist: '7920', datacenter: '17', period: '-50', autoprolong: '-50', instances_os: '2140c514-fa2b-4b38-90e4-f9ff394245d1', servername: 'family-vpn-20261113-0100', licence_agreement: 'on', skipbasket: 'on', sok: 'ok' }
   );
   assert.equal(sent.password, ordered.password, 'пароль root задаётся при заказе');
+  assert.equal(sent.addon_7926, '321');
   await assert.rejects(cloud.order({ name: 'proxyizi' }), /должно начинаться с family-vpn-/);
 
   const server = await cloud.waitFor(ordered.name, { everyMs: 15000 });
@@ -147,7 +150,7 @@ test('Zomro: список, баланс, заказ посуточно, ожид
   assert.equal(await cloud.remove('999'), false, 'нет сервера — нечего удалять');
 
   // заказ не прошёл (сервер не появился) — понятная ошибка по таймауту
-  await assert.rejects(cloud.waitFor('family-vpn-nope', { timeoutMs: 60000 }), /не появился в списке за 1 мин — заказ не прошёл\? Проверьте баланс/);
+  await assert.rejects(cloud.waitFor('family-vpn-nope', { timeoutMs: 60000 }), (err) => err.unconfirmed && /не появился в списке за 1 мин/.test(err.message));
 });
 
 test('zomro-test: заказ → IP → вход по паролю → удаление; пароль не в аргументах и не в выводе', async () => {
@@ -345,7 +348,99 @@ test('смена тарифа: образ ОС — свой у каждого д
 });
 
 // как живая Zomro 14.11.2026: в форме заказа только дополнения и автопродление, образов нет
-const liveForm = { slist: [{ $name: 'addon_8469', val: [{ $key: '1', $: 'a' }, { $key: '2', $: 'b' }, { $key: '3', $: 'c' }] }, { $name: 'autoprolong', val: [{ $key: '-50', $: 'да' }, { $key: 'null', $: 'нет' }] }], metadata: { form: { page: [{ field: [{ $name: 'servername' }, { $name: 'password' }, { $name: 'autoprolong' }] }] } } };
+const liveForm = { slist: [{ $name: 'addon_8469', val: [{ $key: '1', $: 'IPv6' }, { $key: '2', $: 'IPv4' }, { $key: '3', $: 'без IPv4' }] }, renewal], metadata: { form: { page: [{ field: [{ $name: 'servername' }, { $name: 'password' }, { $name: 'autoprolong' }] }] } } };
+
+test('Zomro 7920: IPv4 и продление из основной формы, образ из instances, две цены без ложной тревоги об округлении', async () => {
+  const form = { addon_7926: v(321), autoprolong: v(-50), slist: [ipOptions, renewal] };
+  const z = fakeZomro({ activateAfter: 1, serverOs: 'current-image', forms: {
+    7920: (p) => p.has('sv_field') ? { slist: [renewal] } : form,
+    7864: liveForm
+  } });
+  const lines = [];
+  const cloud = createCloud({ settings, fetch: z.fetch, trace: (s) => lines.push(s) });
+  const order = await cloud.order();
+  const [sent] = z.orders;
+  assert.equal(sent.func, 'instances.order.param');
+  assert.equal(sent.instances_os, 'current-image');
+  assert.equal(sent.addon_7926, '321');
+  assert.equal(sent.autoprolong, '-50');
+  assert.equal(sent.period, '-50');
+  z.servers.at(-1).cost = '0.31 EUR / День';
+  await cloud.waitFor(order.name, { expected: order.expected });
+  const log = lines.join(' ');
+  assert.match(log, /addon_7926=321.*0\.3051 EUR за день.*0\.31 EUR \/ День/);
+  assert.doesNotMatch(log, /отличается|v2\./);
+  for (const secret of [sent.password, sent.authinfo, PASSWORD]) assert.ok(!log.includes(secret));
+  await assert.rejects(cloud.order({ name: order.name }), /уже существует/);
+  await cloud.order({ name: 'family-vpn-another', pricelist: '7864' });
+  assert.equal(z.orders.length, 2);
+  assert.equal(z.orders[1].addon_8469, '2');
+  assert.equal(z.orders[1].addon_7926, undefined);
+});
+
+test('Zomro: отсутствие IPv4, неоднозначный выбор или отключённое продление блокируют оплату', async () => {
+  for (const [slist, error] of [
+    [[renewal], /IPv4/],
+    [[renewal, { $name: 'addon_123', val: [{ $key: '10', $: 'IPv6 (без IPv4)' }] }], /IPv4/],
+    [[renewal, ipOptions, { $name: 'addon_123', val: [{ $key: '33', $: 'IPv4' }] }], /Неоднозначный/],
+    [[ipOptions, { $name: 'autoprolong', val: [{ $key: 'null', $: 'Отключено' }] }], /автопродление/]
+  ]) {
+    const z = fakeZomro({ forms: { '*': { slist } } });
+    const cloud = createCloud({ settings, fetch: z.fetch });
+    await assert.rejects(cloud.order(), error);
+    assert.equal(z.orders.length, 0);
+    assert.equal((await cloud.check({ datacenter: '17' })).some((t) => t.can), false);
+  }
+});
+
+test('Zomro: пустой ответ, корзина или обрыв после заказа — подтверждение по списку без второй оплаты', async () => {
+  for (const [reply, warning] of [[{}, /пустой/], [{ 'lineitem.id': v(44) }, /корзины/], [{ other: v(2) }, /нет однозначного/],
+    ['broken', /не JSON/], [null, /ECONNRESET/]]) {
+    const z = fakeZomro();
+    let ms = 0, reserved = false, beforePayment = false;
+    const fetch = async (url, opts) => {
+      const response = await z.fetch(url, opts);
+      if (!opts.body.has('sok')) return response;
+      beforePayment = reserved;
+      if (!reply) throw Object.assign(new Error(), { code: 'ECONNRESET' });
+      return reply === 'broken' ? new Response('<html>') : Response.json({ doc: reply });
+    };
+    const cloud = createCloud({ settings, fetch, now: () => ms, wait: async (n) => { ms += n; } });
+    const order = await cloud.order({}, () => { reserved = true; });
+    assert.equal(beforePayment, true);
+    assert.match(order.warning, warning);
+    const ids = [];
+    const server = await cloud.waitFor(order.name, { expected: order.expected, onFound: (s) => ids.push(s.id) });
+    assert.deepEqual(ids, [server.id]);
+    assert.equal(z.orders.length, 1);
+    z.servers.at(-1).datacenter = '19';
+    await assert.rejects(cloud.waitFor(order.name, { expected: order.expected }), (err) => err.unconfirmed);
+  }
+});
+
+test('Zomro: серия EAI_AGAIN во время сборки, последующее восстановление, общий срок и отмена', async () => {
+  const z = fakeZomro();
+  let ms = 0, failures = 0;
+  const delays = [];
+  const cloud = createCloud({ settings, now: () => ms, wait: async (n) => { ms += n; delays.push(n); },
+    fetch: async (url, opts) => {
+      if (failures > 0) { failures--; throw Object.assign(new Error(), { code: 'EAI_AGAIN' }); }
+      return z.fetch(url, opts);
+    }
+  });
+  const order = await cloud.order();
+  const server = await cloud.waitFor(order.name, { onFound: () => { failures = 4; } });
+  assert.equal(server.status, 'active');
+  assert.deepEqual(delays, [15000, 1000, 3000, 15000, 1000]);
+  assert.equal(z.orders.length, 1);
+  const start = ms;
+  failures = 100;
+  await assert.rejects(cloud.waitFor(order.name, { timeoutMs: 2000 }), (err) => err.unconfirmed && /EAI_AGAIN/.test(err.message));
+  assert.equal(ms - start, 2000);
+  const stop = ms + 1000;
+  await assert.rejects(cloud.waitFor(order.name, { shouldStop: () => { if (ms >= stop) throw new Error('отмена'); } }), /отмена/);
+  assert.equal(ms, stop);
+});
 
 test('какие тарифы можно заказать: форма открылась — можно; образ — из формы, из догрузки или как у вашего сервера', async () => {
   const z = fakeZomro({

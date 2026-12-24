@@ -4,19 +4,19 @@
 // Ни одного — ошибка: переезд идёт к следующему хостеру. 25.11.2026 Zomro приняла заказ на
 // тариф без свободных мест и 90 минут держала сервер «в сборке» — так время не теряется.
 //
-// Проверка сама не удалась (API хостера ответил ошибкой на список тарифов) — заказ выбранного
-// тарифа, как раньше: проверка не должна мешать переезду, который без неё прошёл бы.
+// Сетевой сбой Zomro не означает нехватку ресурсов. Не переключаем из-за него тариф.
 
 const price = (t) => (typeof t.perDay === 'number' ? t.perDay : Infinity);
 
 // provider — 'zomro' | 'aeza'; settings — config[provider]; итог: null (проверить не вышло) или
-// { tariff, os, changed, skipped }. os — образ ОС для заказа другого тарифа (null — как обычно).
+// { tariff, os, changed, skipped }. У Zomro образ проверяется и на исходном тарифе.
 async function chooseTariff({ provider, cloud, settings }) {
   const selected = String((provider === 'aeza' ? settings.product : settings.pricelist) ?? '');
   let list;
   try {
     list = await cloud.tariffs();
   } catch (err) {
+    if (provider === 'zomro' && (err.temporary || ['auth', 'access'].includes(err.type))) throw err;
     return { tariff: null, os: null, changed: false, skipped: [], warning: `тарифы не проверены (${err.message}) — заказываю выбранный` };
   }
   const chosen = list.find((t) => t.pricelist === selected && (provider !== 'zomro' || t.datacenter === String(settings.datacenter ?? ''))) ?? null;
@@ -31,13 +31,15 @@ async function chooseTariff({ provider, cloud, settings }) {
     try {
       [r] = await cloud.check({ list: [t] });
     } catch (err) {
+      if (provider === 'zomro' && (err.temporary || ['auth', 'access'].includes(err.type))) throw err;
       r = { ...t, can: false, reason: err.message };
     }
     // у Zomro в форме бывает без списка образов: тогда — образ из настроек (тот же дата-центр)
     const imageUnknown = !r.can && r.noImage && settings.os;
     if (r.can || imageUnknown) {
       const changed = t !== chosen;
-      return { tariff: t, os: changed ? (r.can ? r.os?.id ?? null : settings.os) : null, changed, skipped };
+      const os = provider === 'zomro' || changed ? (r.can ? r.os?.id ?? null : settings.os) : null;
+      return { tariff: t, os, changed, skipped };
     }
     skipped.push(`${t.name || t.pricelist} (${t.price || '?'}) — ${r.reason ?? 'нельзя заказать'}`);
   }

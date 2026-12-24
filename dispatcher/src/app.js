@@ -57,7 +57,7 @@ async function createDispatcher({ config, fetch = globalThis.fetch, run = defaul
   monitor = createMonitor({ config, state, notify, fetch, ...(lookup ? { lookup } : {}), now, log: migrationLog });
   backups = createBackups({ config, keys, state, notify, isServerUp: monitor.isUp, run: migrationRun, now, log: migrationLog });
   // хостеры в порядке CLOUD_ORDER: первый — основной; cloud — он же (для команд без --provider)
-  const make = { zomro: () => createCloud({ settings: config.zomro, fetch, now }), aeza: () => createAeza({ settings: config.aeza, fetch, now }) };
+  const make = { zomro: () => createCloud({ settings: config.zomro, fetch, now, trace: journal.write }), aeza: () => createAeza({ settings: config.aeza, fetch, now }) };
   const clouds = Object.fromEntries(config.providers.map((name) => [name, make[name]()]));
   const cloud = clouds[config.providers[0]] ?? null;
   const orders = createOrders(config.dataDir, { now });

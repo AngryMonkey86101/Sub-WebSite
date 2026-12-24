@@ -254,11 +254,14 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
   async function orderServer({ planned = false } = {}) {
     const errors = [];
     const list = providerList();
+    const pending = orders.list().find((e) => e.purpose === 'pending' && list.includes(e.provider) && e.until > now());
+    if (pending) throw new MigrationError(`итог заказа ${pending.name} у ${NAMES[pending.provider]} неизвестен. Проверьте кабинет хостера. Повторный заказ остановлен.`);
     for (const name of list) {
       const cloud = clouds[name];
       const settings = config[name];
       let ordered = null;
       let submitted = null;
+      let confirmedId = null;
       try {
         const { amount, currency } = await cloud.balance();
         if (amount < 1) throw new MigrationError(`на балансе ${amount} ${currency} — пополните хотя бы до 2 EUR`);
@@ -270,6 +273,8 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         if (typeof cloud.tariffs === 'function' && typeof cloud.check === 'function') {
           const pick = await chooseTariff({ provider: name, cloud, settings });
           if (pick.warning) say(`  ⚠ ${NAMES[name]}: ${pick.warning}`);
+          if (name === 'zomro' && pick.os) extra.os = pick.os;
+          if (name === 'zomro' && Number.isFinite(pick.tariff?.perDay)) journal.write(`Zomro — цена в каталоге: ${pick.tariff.perDay} EUR за день`);
           if (pick.changed) {
             const t = pick.tariff;
             extra = { [name === 'aeza' ? 'product' : 'pricelist']: t.pricelist, ...(pick.os ? { os: pick.os } : {}) };
@@ -278,22 +283,32 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           }
         }
         const tracking = { until: now() + settings.buildTimeout + settings.sshTimeout + 2 * HOUR, purpose: 'migration', provider: name };
-        if (planned) {
+        if (planned && name !== 'zomro') {
           // Запись переживёт обрыв сразу после принятия заказа хостером.
           orders.track(wanted, tracking);
           submitted = wanted;
         }
         journal.write(`Заказ ${wanted} — ${NAMES[name]}, тариф ${extra.product ?? extra.pricelist ?? settings.product ?? settings.pricelist}, дата-центр ${settings.datacenter ?? 'по тарифу'}`);
-        ordered = await cloud.order({ name: wanted, ...extra });
+        ordered = await cloud.order({ name: wanted, ...extra }, (orderName, terms) => {
+          orders.reserve(orderName, { ...tracking, ...terms });
+          submitted = orderName;
+        });
         journal.hide(ordered.password);
-        orders.track(ordered.name, tracking);
+        if (!submitted || name !== 'zomro') orders.track(ordered.name, tracking);
         if (submitted && submitted !== ordered.name) orders.done(submitted);
         phase('building', { server: ordered.name, provider: name });
-        say(`Заказан ${ordered.name} у ${NAMES[name]}, жду сборку до ${Math.round(settings.buildTimeout / MIN)} мин (отменить ожидание — меню, «Переезд сейчас»)`);
+        if (ordered.warning) say(`  ⚠ ${NAMES[name]}: ${ordered.warning}. Проверяю список VPS без повторного заказа.`);
+        say(`Запрос на ${ordered.name} у ${NAMES[name]}, жду сборку до ${Math.round(settings.buildTimeout / MIN)} мин (отменить ожидание — меню, «Переезд сейчас»)`);
         const stop = stopper(cancel, now());
         const built = await cloud.waitFor(ordered.name, {
           timeoutMs: settings.buildTimeout,
           shouldStop: stop,
+          expected: ordered.expected,
+          onFound: (s) => {
+            orders.track(ordered.name, { ...tracking, id: s.id });
+            confirmedId = s.id;
+            say(`  ${NAMES[name]}: ${ordered.name} появился в списке, id ${s.id}, состояние: ${s.status ?? '?'}`);
+          },
           progress: ({ minutes, status }) => {
             touch();
             say(`  … собирается ${minutes} мин, состояние: ${status}`);
@@ -317,7 +332,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         errors.push(`${NAMES[name]}: ${err.message}`);
         say(`✗ ${NAMES[name]}: ${err.message}`);
         if (submitted && !ordered) {
-          if (!(err.status >= 400 && err.status < 500 && err.status !== 408)) {
+          if (!err.rejected && !(err.status >= 400 && err.status < 500 && err.status !== 408)) {
             throw new MigrationError(`итог заказа ${submitted} у ${NAMES[name]} неизвестен: ${err.message}. Запись оставлена для уборки.`);
           }
           orders.done(submitted);
@@ -330,8 +345,11 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           await notify(`⏭ Ожидание сборки у ${NAMES[name]} отменено — заказываю у следующего хостера: ${NAMES[list[list.indexOf(name) + 1]]}.`);
           continue;
         }
+        if (ordered && (err.unconfirmed || (name === 'zomro' && submitted && !confirmedId))) {
+          throw new MigrationError(`итог заказа ${ordered.name} у ${NAMES[name]} неизвестен: ${err.message}. Проверьте кабинет хостера. Запись оставлена для уборки.`);
+        }
         if (ordered) {
-          const target = (await cloud.servers().catch(() => [])).find((x) => x.name === ordered.name);
+          const target = (await cloud.servers().catch(() => [])).find((x) => x.name === ordered.name && (!confirmedId || x.id === confirmedId));
           if (target) {
             try {
               await cloud.removeWhenReady(target.id, { timeoutMs: 5 * MIN });

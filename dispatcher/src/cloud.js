@@ -1,6 +1,8 @@
 import { randomInt } from 'node:crypto';
+import { isIPv4 } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createZomro, ZomroError } from './zomro.js';
+import { orderTerms, orderReply, dailyPrice } from './zomroForm.js';
 
 // Серверы VPN у Zomro: заказ, ожидание, список, удаление, баланс (docs/PLAN.md, раздел 15, этап 4).
 //
@@ -8,11 +10,10 @@ import { createZomro, ZomroError } from './zomro.js';
 //   - облачные VPS — func=instances (модуль Fleio), вход — authinfo (логин и пароль в запросе);
 //   - заказ — func=instances.order.param: pricelist, datacenter, period=-50 (посуточно),
 //     instances_os (номер образа), servername, password (root), autoprolong, licence_agreement;
-//     IPv4 — дополнение addon_7926=321 (выбрано по умолчанию); оплата — с лицевого счёта;
+//     IPv4 — дополнение из формы конкретного тарифа; оплата — с лицевого счёта;
 //   - тарификация почасовая (it_accurate_billing=hours): удалённый сервер дальше не оплачивается;
 //   - баланс — func=subaccount.
-// Удаление (instances.delete) и ответ на подтверждённый заказ на живом аккаунте ещё не проверены —
-// их проверяет команда zomro-test (пробный заказ и удаление, несколько центов).
+// Ответ на заказ сверяем с instances. Пробный заказ и удаление — команда zomro-test.
 //
 // Диспетчер трогает только свои серверы: их имя начинается с PREFIX. Ваши прочие серверы у Zomro
 // он видит в списке, но удалить не может.
@@ -76,7 +77,7 @@ function shape(x) {
     id: String(x.id ?? x.elid ?? ''),
     name: x.servername ?? '',
     title: x.name ?? '',
-    ip: /^\d{1,3}(\.\d{1,3}){3}$/.test(x.ip ?? '') ? x.ip : null,
+    ip: isIPv4(x.ip) && x.ip !== '0.0.0.0' ? x.ip : null,
     status: x.instance_status ?? null,
     pricelist: String(x.pricelist_id ?? x.pricelist ?? ''),
     datacenter: String(x.datacenter ?? ''),
@@ -90,11 +91,11 @@ function shape(x) {
 }
 
 // settings — config.zomro: { url, user, password, pricelist, datacenter, os }
-function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(), wait = sleep }) {
-  const zomro = createZomro({ settings, fetch });
+function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(), wait = sleep, trace = () => {} }) {
+  const zomro = createZomro({ settings, fetch, now, wait, trace });
 
-  async function servers() {
-    return (await zomro.list('instances')).map(shape);
+  async function servers(options) {
+    return (await zomro.list('instances', {}, options)).map(shape);
   }
 
   async function server(id) {
@@ -112,46 +113,104 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
   // Заказ посуточного сервера. Возвращает имя и пароль root — сервер появится в списке через
   // несколько минут (waitFor). Деньги списываются с лицевого счёта.
   // pricelist и os — другой тариф того же дата-центра (переезд: выбранный нельзя заказать)
-  async function order({ name = serverName(now()), password = newPassword(), pricelist = settings.pricelist, os = settings.os } = {}) {
+  async function order({ name = serverName(now()), password = newPassword(), pricelist = settings.pricelist, os = settings.os } = {}, beforeSubmit) {
     if (!NAME.test(name)) throw new ZomroError(`Имя сервера должно начинаться с ${PREFIX}`);
     if (!strongPassword(password)) throw new ZomroError('Пароль root не подходит Zomro: нужно от 12 символов, строчные, заглавные, цифры и спецсимволы');
-    const doc = await zomro.call('instances.order.param', {
-      pricelist,
-      datacenter: settings.datacenter,
-      period: '-50',
-      autoprolong: '-50',
-      instances_os: os,
-      servername: name,
-      password,
-      use_ssh_key: 'off',
-      licence_agreement: 'on',
-      order_count: '1',
-      skipbasket: 'on',
-      sok: 'ok'
-    });
-    return { name, password, response: Object.keys(doc ?? {}) };
+    const datacenter = settings.datacenter;
+    const form = await orderForm({ pricelist, datacenter, validate: true });
+    const known = await servers();
+    if (known.some((s) => s.name === name)) throw new ZomroError(`Сервер ${name} уже существует, заказ остановлен`);
+    const { ip, autoprolong, price } = form.terms;
+    let source = form.images.length ? 'форма' : 'VPS в этом дата-центре';
+    try {
+      os = (await pickOs({ pricelist, datacenter, current: os, known, form })).id;
+    } catch (err) {
+      if (!err.noImage || !os) throw err;
+      source = 'настройки, образ не подтверждён';
+    }
+    trace(`Zomro — тариф ${pricelist}, IPv4 ${ip.field}=${ip.key}, ОС: ${source}, autoprolong=${autoprolong}, цена формы: ${price ? price + ' EUR за день' : 'не указана'}`);
+    // Записать намерение на диск только после проверки имени и до платного запроса.
+    beforeSubmit?.(name, { pricelist, datacenter });
+    let warning;
+    try {
+      const doc = await zomro.call('instances.order.param', {
+        ...formParams(pricelist, datacenter),
+        autoprolong,
+        [ip.field]: ip.key,
+        instances_os: os,
+        servername: name,
+        password,
+        use_ssh_key: 'off',
+        licence_agreement: 'on',
+        order_count: '1',
+        skipbasket: 'on',
+        sok: 'ok'
+      });
+      warning = orderReply(doc);
+    } catch (err) {
+      if (!err.temporary && err.status < 500 && (err.type || err.status >= 400)) {
+        err.rejected = true;
+        throw err;
+      }
+      // Ответ мог потеряться уже после списания. Дальше только опрос instances.
+      warning = err.message;
+    }
+    return { name, password, warning, expected: { pricelist, datacenter, price } };
   }
 
   // Ждать, пока заказанный сервер станет активным и получит IPv4. Zomro собирает долго — предел
   // по умолчанию из настроек (ZOMRO_BUILD_MIN). progress — раз в reportMs: сколько ждём и состояние.
-  async function waitFor(name, { timeoutMs = settings.buildTimeout ?? 90 * 60000, everyMs = 15000, reportMs = 5 * 60000, progress = null, shouldStop = null } = {}) {
+  async function waitFor(name, { timeoutMs = settings.buildTimeout ?? 90 * 60000, everyMs = 15000, reportMs = 5 * 60000, progress, shouldStop, expected, onFound } = {}) {
     const started = now();
     const deadline = started + timeoutMs;
     let reported = started;
-    for (;;) {
-      // отмена ожидания (cancel.js): бросает CancelledError
-      shouldStop?.();
-      const found = (await servers()).find((s) => s.name === name);
-      if (found?.ip && found.status === 'active') return found;
+    let seen = null;
+    let failure = null;
+    let retryAt = started;
+    while (now() < deadline) {
+      let matches = [];
+      if (now() < retryAt) {
+        shouldStop?.(); // даже при длинном Retry-After поддерживаем отмену и отчёт о ходе
+      } else {
+        try {
+          matches = (await servers({ deadline, shouldStop })).filter((s) => s.name === name);
+          failure = null;
+        } catch (err) {
+          if (!(err instanceof ZomroError)) throw err; // в том числе отмена оператором
+          if (!err.temporary) {
+            err.unconfirmed = !seen;
+            throw err;
+          }
+          failure = err;
+          retryAt = now() + err.retryAfter;
+        }
+      }
+      const [found] = matches;
+      if (found) {
+        if (matches.length > 1 || !/^\d+$/.test(found.id) || (seen && seen.id !== found.id) ||
+            (expected && (found.pricelist !== String(expected.pricelist) || found.datacenter !== String(expected.datacenter)))) {
+          throw Object.assign(new ZomroError(`Нельзя однозначно сопоставить ${name} с заказом в Zomro`), { unconfirmed: true });
+        }
+        if (!seen) onFound?.(found);
+        seen = found;
+        if (found.ip && found.status === 'active') {
+          const cost = dailyPrice(found.cost);
+          const differs = cost && expected?.price && Math.abs(Number(cost) - Number(expected.price)) > 0.005001;
+          trace(`Zomro instances — VPS ${found.id}, цена: ${cost ? cost + ' EUR / День' : 'суточная цена не распознана'}${differs ? ' (отличается от формы)' : ''}`);
+          return found;
+        }
+      }
       if (progress && now() - reported >= reportMs) {
         reported = now();
-        progress({ minutes: Math.round((now() - started) / 60000), status: found ? found.status ?? '?' : 'ещё нет в списке' });
+        progress({ minutes: Math.round((now() - started) / 60000), status: failure?.message ?? (found ? found.status ?? '?' : 'ещё нет в списке') });
       }
-      if (now() >= deadline) {
-        throw new ZomroError(found ? `Сервер ${name} не стал активным за ${Math.round(timeoutMs / 60000)} мин (состояние: ${found.status ?? '?'})` : `Сервер ${name} не появился в списке за ${Math.round(timeoutMs / 60000)} мин — заказ не прошёл? Проверьте баланс и кабинет Zomro`);
-      }
-      await wait(everyMs);
+      const delay = Math.min(everyMs, deadline - now());
+      if (delay > 0) await wait(delay);
     }
+    const minutes = Math.round(timeoutMs / 60000);
+    const message = seen ? `Сервер ${name} не стал активным за ${minutes} мин (состояние: ${seen.status ?? '?'})`
+      : `Сервер ${name} не появился в списке за ${minutes} мин — проверьте заказ и баланс в кабинете Zomro`;
+    throw Object.assign(new ZomroError(message + (failure ? `. ${failure.message}` : '')), { unconfirmed: !seen });
   }
 
   // Удалить сервер. Только свои (имя с PREFIX) — или явно разрешённый (allow: id прежнего
@@ -264,15 +323,17 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
     return { form: doc, sv };
   }
 
-  async function orderForm({ pricelist, datacenter }) {
+  async function orderForm({ pricelist, datacenter, validate = false }) {
     const doc = await zomro.call('instances.order.param', formParams(pricelist, datacenter));
+    const terms = validate ? orderTerms(doc) : null;
     let images = imagesOf(doc);
     let source = 'form';
     if (!images.length) {
       try {
         images = imagesOf(await zomro.call('instances.order.param', { ...formParams(pricelist, datacenter), sv_field: 'instances_os' }));
         source = 'sv_field';
-      } catch {
+      } catch (err) {
+        if (err.temporary || ['auth', 'access'].includes(err.type)) throw err;
         // догрузка не поддерживается — не беда, дальше образ купленного сервера
       }
     }
@@ -282,7 +343,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
       .filter(Boolean)
       .join('; ')
       .slice(0, 300);
-    return { images, source, lists: listsOf(doc), fields: fieldsList(doc?.metadata).slice(0, 40), note };
+    return { images, source, terms, lists: listsOf(doc), fields: fieldsList(doc?.metadata).slice(0, 40), note };
   }
 
   async function osImages({ pricelist, datacenter }) {
@@ -301,8 +362,8 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
   // Образ для заказа: прежний, если он есть; иначе Ubuntu 24.04, затем 22.04; образ купленного
   // сервера в этом дата-центре — если ничего другого нет. Форма не открылась — ошибка Zomro как есть.
   // known — список серверов, если уже получен (check проверяет много тарифов подряд)
-  async function pickOs({ pricelist, datacenter, current = settings.os, known = null }) {
-    const form = await orderForm({ pricelist, datacenter });
+  async function pickOs({ pricelist, datacenter, current = settings.os, known = null, form = null }) {
+    form ??= await orderForm({ pricelist, datacenter, validate: true });
     let images = form.images;
     let fromServers = false;
     if (!images.length) {
@@ -315,7 +376,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
       err.noImage = true;
       throw err;
     }
-    const found = images.find((o) => o.id === current) ?? images.find((o) => /ubuntu.*24\.04/i.test(o.name)) ?? images.find((o) => /ubuntu.*22\.04/i.test(o.name)) ?? (fromServers ? images[0] : null);
+    const found = images.find((o) => o.id === current) ?? images.find((o) => /ubuntu.*24\.04/i.test(o.name)) ?? images.find((o) => /ubuntu.*22\.04/i.test(o.name));
     if (!found) throw new ZomroError(`Для тарифа ${pricelist} нет Ubuntu 24.04 или 22.04 (есть: ${images.slice(0, 6).map((o) => o.name || o.id).join(', ')}) — выберите другой тариф`);
     return { id: found.id, name: fromServers ? `${found.name} (образ вашего сервера ${found.from})` : found.name };
   }
@@ -332,10 +393,12 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
         continue;
       }
       try {
-        known ??= await servers().catch(() => []);
-        const os = await pickOs({ pricelist: t.pricelist, datacenter: t.datacenter, known });
+        const form = await orderForm({ pricelist: t.pricelist, datacenter: t.datacenter, validate: true });
+        if (!form.images.length) known ??= await servers();
+        const os = await pickOs({ pricelist: t.pricelist, datacenter: t.datacenter, known, form });
         out.push({ ...t, can: true, os });
       } catch (err) {
+        if (err.temporary || ['auth', 'access'].includes(err.type)) throw err;
         out.push({ ...t, can: false, noImage: Boolean(err.noImage), reason: err.noImage ? `форма открыта, номер образа ОС неизвестен — order-form ${t.pricelist} ${t.datacenter}` : err.message });
       }
     }

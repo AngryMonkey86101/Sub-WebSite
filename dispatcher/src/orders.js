@@ -3,7 +3,7 @@ import { join } from 'node:path';
 
 // Учёт серверов, которые нужно будет удалить. Два вида записей:
 //
-//   заказ диспетчера (по имени family-vpn-…) — пишется сразу после отправки заказа. Zomro собирает
+//   заказ диспетчера (по имени family-vpn-…) — для Zomro пишется до отправки заказа. Zomro собирает
 //   сервер долго, заказ может прерваться: оборвалась сессия с тестом, перезапустился контейнер,
 //   сервер появился в списке уже после того, как его перестали ждать. Когда срок записи (until)
 //   выходит, служба удаляет такой сервер сама. Принятый в работу сервер из учёта вычёркивается;
@@ -30,9 +30,16 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
     return join(dir, `${key}.json`);
   };
 
-  function write(entry) {
+  function write(entry, flag = 'w') {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(file(keyOf(entry)), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    writeFileSync(file(keyOf(entry)), `${JSON.stringify(entry)}\n`, { mode: 0o600, flag });
+  }
+
+  // Запись без пароля. Другой процесс не должен перезаписать одноимённый заказ.
+  function reserve(name, { until, provider, pricelist, datacenter }) {
+    const pending = list().find((e) => e.provider === provider && e.purpose === 'pending' && e.until > now());
+    if (pending) throw new Error(`Итог заказа ${pending.name} ещё неизвестен. Проверьте кабинет Zomro перед новым заказом`);
+    write({ name, purpose: 'pending', provider, pricelist, datacenter, orderedAt: now(), until }, 'wx');
   }
 
   // заказ диспетчера; provider — у какого хостера (zomro, aeza): удалять — там же
@@ -98,7 +105,17 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
       }
       const manual = entry.purpose === 'manual';
       const label = manual ? `${entry.name || entry.id} (id ${entry.id})` : entry.name;
-      const server = lists[provider].find((s) => (entry.id ? s.id === entry.id : s.name === entry.name));
+      const matches = lists[provider].filter((s) => (entry.id ? s.id === entry.id : s.name === entry.name));
+      const [server] = matches;
+      if (matches.length > 1 || (server && entry.purpose === 'pending' &&
+          ((entry.pricelist && server.pricelist !== entry.pricelist) || (entry.datacenter && server.datacenter !== entry.datacenter)))) {
+        waiting.push(label);
+        if (!entry.alerted) {
+          write({ ...entry, alerted: now(), error: 'неоднозначное соответствие заказу' });
+          await notify(`⚠️ Проверьте ${label} в кабинете хостера. Не удалось однозначно определить VPS для удаления.`);
+        }
+        continue;
+      }
       if (server && protects(provider, server)) continue;
       const status = server?.status ?? null;
       if (server && (server.ours || (manual && entry.foreign)) && !/delet/i.test(status ?? '')) {
@@ -154,7 +171,7 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
     return { queued: false };
   }
 
-  return { track, enqueue, dequeue, done, list, queue, sweep, abandon };
+  return { reserve, track, enqueue, dequeue, done, list, queue, sweep, abandon };
 }
 
 export { createOrders };
