@@ -1,2 +1,3 @@
 server/scripts/windows/* -text
 dispatcher/scripts/check-zomro-api.sh text eol=lf
+dispatcher/scripts/test-zomro-branch.sh text eol=lf
