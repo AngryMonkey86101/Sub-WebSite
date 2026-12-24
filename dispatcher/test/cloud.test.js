@@ -276,6 +276,40 @@ test('брошенный заказ: тест не дождался сервер
   }
 });
 
+test('отмена и уборка не удаляют одноимённый VPS с другим тарифом, дата-центром или id', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatcher-orders-conflict-'));
+  try {
+    const orders = createOrders(dir);
+    const name = 'family-vpn-double';
+    const provider = 'zomro';
+    const intended = { id: '101', name, pricelist: '7920', datacenter: '17', ours: true };
+    const removed = [];
+    let rows = [];
+    const cloud = { servers: async () => rows, remove: async (id) => removed.push(id) };
+    const sweep = () => orders.sweep({ cloud, notify: async () => {} });
+    for (const other of [{ pricelist: '7864' }, { datacenter: '19' }, { id: '102' }]) {
+      const duplicate = { ...intended, ...other };
+      rows = other.id ? [duplicate, intended] : [duplicate];
+      orders.reserve(name, { provider, pricelist: '7920', datacenter: '17', until: Date.now() + 10000 });
+      await assert.rejects(orders.abandon({ cloud, provider, name }), /однозначно/);
+      assert.deepEqual(orders.queue(), []);
+      assert.deepEqual((await sweep()).waiting, [name]);
+      orders.done(name);
+    }
+    orders.track(name, { id: '101', provider, until: Date.now() + 10000 });
+    rows = [{ ...intended, id: '102' }];
+    assert.equal((await orders.abandon({ cloud, provider, name })).queued, false);
+    assert.equal(orders.list()[0].id, '101');
+    await sweep();
+    assert.deepEqual(removed, []);
+    rows.push(intended);
+    await sweep();
+    assert.deepEqual(removed, ['101']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('сервер не собрался вовремя: Zomro не даёт удалить («Услуга не активна») — дождаться сборки и удалить', async () => {
   // опрос раз в 15 с: 10 мин ожидания — 40 опросов; сервер активен на 45-м — уже после того,
   // как ждать перестали, во время повторов удаления (раз в минуту)

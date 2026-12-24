@@ -22,6 +22,19 @@ const MANUAL = /^manual-(zomro|aeza)-\d{1,12}$/;
 // пока сервер в этих состояниях, хостер его не удалит — ждём без шума
 const BUILDING = /activation|building|creating|install|processing|pending|wait|new|order/i;
 
+// Не подменять известный id одноимённым VPS. Пока id нет, сверяем
+// параметры из заявки. При неоднозначности не разрешаем удаление.
+function lookupOrder(servers, entry) {
+  const matches = servers.filter((s) => entry.id ? s.id === entry.id : s.name === entry.name);
+  const [server] = matches;
+  const conflict = matches.length > 1 || (server && (
+    (entry.pricelist && server.pricelist !== entry.pricelist) ||
+    (entry.datacenter && server.datacenter !== entry.datacenter) ||
+    (entry.purpose !== 'manual' && entry.id && server.name !== entry.name)
+  ));
+  return { server, conflict };
+}
+
 function createOrders(dataDir, { now = () => Date.now() } = {}) {
   const dir = join(dataDir, 'orders');
   const keyOf = (entry) => (entry.purpose === 'manual' ? `manual-${entry.provider}-${entry.id}` : entry.name);
@@ -105,10 +118,8 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
       }
       const manual = entry.purpose === 'manual';
       const label = manual ? `${entry.name || entry.id} (id ${entry.id})` : entry.name;
-      const matches = lists[provider].filter((s) => (entry.id ? s.id === entry.id : s.name === entry.name));
-      const [server] = matches;
-      if (matches.length > 1 || (server && entry.purpose === 'pending' &&
-          ((entry.pricelist && server.pricelist !== entry.pricelist) || (entry.datacenter && server.datacenter !== entry.datacenter)))) {
+      const { server, conflict } = lookupOrder(lists[provider], entry);
+      if (conflict) {
         waiting.push(label);
         if (!entry.alerted) {
           write({ ...entry, alerted: now(), error: 'неоднозначное соответствие заказу' });
@@ -161,13 +172,16 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
   // удаление по номеру; ещё не виден — запись заказа с вышедшим сроком: уборка удалит его, когда
   // он появится. Возвращает, что сделано.
   async function abandon({ cloud, provider, name }) {
-    const found = (await cloud.servers().catch(() => [])).find((s) => s.name === name);
-    if (found) {
+    const entry = list().find((e) => e.purpose !== 'manual' && e.provider === provider && e.name === name);
+    const { server: found, conflict } = lookupOrder(await cloud.servers().catch(() => []), entry ?? { name });
+    if (found && !conflict) {
       enqueue({ provider, id: found.id, name });
       done(name);
       return { queued: true, id: found.id, status: found.status };
     }
-    track(name, { until: now(), purpose: 'abandoned', provider });
+    // После ошибки чтения или конфликта не теряем id, тариф и дата-центр.
+    write({ orderedAt: now(), name, provider, ...entry, until: now(), purpose: 'abandoned' });
+    if (conflict) throw new Error(`Нельзя однозначно определить ${name} для удаления. Проверьте кабинет хостера.`);
     return { queued: false };
   }
 

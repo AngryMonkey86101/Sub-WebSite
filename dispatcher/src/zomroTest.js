@@ -85,10 +85,9 @@ async function zomroTest({ cloud, run, notify, orders = null, cancel = null, out
     }
     // отменили ожидание: собирающийся сервер — в очередь на удаление, ждать его здесь не нужно
     if (err instanceof CancelledError && orders) {
+      ordered.abandoned = true;
       const r = await orders.abandon({ cloud, provider: cloud.provider ?? 'zomro', name: ordered.name });
       out(r.queued ? `  ${ordered.name} (id ${r.id}) — в очереди на удаление: служба удалит его после сборки` : `  ${ordered.name} ещё не виден у хостера — уборка удалит его, когда появится`);
-      server = null;
-      ordered.abandoned = true;
     }
     throw err;
   } finally {
