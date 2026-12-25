@@ -143,7 +143,7 @@ test('проба Zomro: один заказ, вход по SSH и удалени
   const r = run();
   assert.equal(r.code, 0, r.output);
   assert.deepEqual(r.calls, ['mock order 7920 321', 'mock TCP 192.0.2.2', 'mock spawn sshpass', 'mock delete 8000001']);
-  const log = readFileSync(join(dir, 'zomro-test-986c13f.log'), 'utf8');
+  const log = readFileSync(join(dir, 'zomro-test-67d4e7b.log'), 'utf8');
   assert.match(log, /family-vpn-test-.*[\s\S]+8000001[\s\S]+ИТОГ=0\s*$/);
   assert.doesNotMatch(log, /mockSecret|authinfo|SSHPASS/);
   const repeat = run();

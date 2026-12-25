@@ -5,8 +5,8 @@ set -euo pipefail
 umask 077
 repo=/root/sub-website
 branch=codex/zomro-order-reliability
-sha=986c13fc392c5ef6800f7bc1a44c409f23d5de47
-name=zomro-test-986c13f
+sha=67d4e7b2cd04b22a77ac5b88462b304a292a9e17
+name=zomro-test-67d4e7b
 log=/data/$name.log
 mode=ask
 options=()
@@ -50,11 +50,11 @@ git -C "$repo" fetch --no-tags --no-write-fetch-head origin "refs/heads/$branch:
 git -C "$repo" merge-base --is-ancestor "$sha" "origin/$branch" || die 'В ветке нет проверенного коммита.'
 git -C "$repo" diff --quiet "$sha" "origin/$branch" -- dispatcher/src dispatcher/package.json ||
   die 'Код ветки изменился после проверки. Заказ остановлен.'
-work=$(mktemp -d /root/.zomro-test-986c13f.XXXXXXXX)
+work=$(mktemp -d /root/.zomro-test-67d4e7b.XXXXXXXX)
 cleanup() {
   # При разрыве SSH оставляем файлы работающему контейнеру.
   if [[ -n ${container-} ]] && docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -qx true; then return; fi
-  if [[ $work == /root/.zomro-test-986c13f.???????? ]]; then rm -rf -- "$work"; fi
+  if [[ $work == /root/.zomro-test-67d4e7b.???????? ]]; then rm -rf -- "$work"; fi
 }
 trap cleanup EXIT
 mkdir "$work/app"
@@ -92,7 +92,7 @@ async function trial() {
   const { dataDir, zomro: settings } = config;
   if (settings?.url !== 'https://api.zomro.com/') throw Error('Проверьте настройки и адрес API Zomro.');
   const { pricelist, datacenter, buildTimeout, sshTimeout } = settings;
-  const path = join(dataDir, 'zomro-test-986c13f.log');
+  const path = join(dataDir, 'zomro-test-67d4e7b.log');
   const orders = createOrders(dataDir);
   const state = createState(dataDir);
   const plan = createPlannedRotation({ config, state, storage: createState(dataDir, 'planned-rotation.json'), orders });
