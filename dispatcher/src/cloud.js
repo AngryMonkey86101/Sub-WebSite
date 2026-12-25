@@ -1,7 +1,7 @@
 import { randomInt } from 'node:crypto';
 import { isIPv4 } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { createZomro, ZomroError } from './zomro.js';
+import { createZomro, ZomroError, isZomroBuilding } from './zomro.js';
 import { orderTerms, orderReply, dailyPrice, publicImages } from './zomroForm.js';
 
 // Серверы VPN у Zomro: заказ, ожидание, список, удаление, баланс (docs/PLAN.md, раздел 15, этап 4).
@@ -133,7 +133,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
     os = (await pickOs({ pricelist, datacenter, current: os, form })).id;
     trace(`Zomro — тариф ${pricelist}, ДЦ ${datacenter}, IPv4 ${ip.field}=${ip.key}, instances_os=${os} (${form.source}), autoprolong=${autoprolong}, цена формы: ${price ? price + ' EUR за день' : 'не указана'}`);
     // Записать намерение на диск только после проверки имени и до платного запроса.
-    beforeSubmit?.(name, { pricelist, datacenter, os });
+    beforeSubmit?.(name, { pricelist, datacenter, os }, known);
     let warning;
     try {
       const doc = await zomro.call('instances.order.param', {
@@ -184,12 +184,16 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
         shouldStop?.(); // даже при длинном Retry-After поддерживаем отмену и отчёт о ходе
       } else {
         try {
-          matches = (await servers({ deadline: last ? now() + 30000 : deadline, shouldStop })).filter((s) => s.name === name);
+          const all = await servers({ deadline: last ? now() + 30000 : deadline, shouldStop });
+          matches = all.filter((s) => s.name === name);
+          if (matches.length === 1 && all.some(s => s !== matches[0] && s.id === matches[0].id)) {
+            throw Object.assign(new ZomroError(`Повторяющийся ID VPS ${name} в списке Zomro`), { unconfirmed: true });
+          }
           failure = null;
         } catch (err) {
           if (!(err instanceof ZomroError)) throw err; // в том числе отмена оператором
           if (!err.temporary) {
-            err.unconfirmed = Boolean(buildLimitMs) || !seen;
+            err.unconfirmed ||= Boolean(buildLimitMs) || !seen;
             throw err;
           }
           failure = err;
@@ -211,7 +215,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
           trace(`Zomro instances — VPS ${found.id}, цена: ${cost ? cost + ' EUR / День' : 'суточная цена не распознана'}${differs ? ' (отличается от формы)' : ''}`);
           return found;
         }
-        if (pollStarted >= buildDeadline && /^(building|creating|provisioning|installing|pending)$/i.test(found.status)) {
+        if (pollStarted >= buildDeadline && isZomroBuilding(found.status)) {
           shouldStop?.();
           throw new ZomroBuildTimeout(found, buildDeadline - started);
         }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # На VPS диспетчера: bash /root/test-zomro-branch.sh [--check | --status] [--tariff 7864]
-# Один заказ на эту версию. Без checkout, перезапуска службы и правок .env.
+# Один заказ на одно BUY. Новая попытка в этой версии только после передачи зависшего VPS в очередь.
 set -euo pipefail
 umask 077
 repo=/root/sub-website
@@ -39,10 +39,17 @@ show_status() {
 }
 if [[ $mode == status ]]; then show_status; exit 0; fi
 [[ $(docker inspect -f '{{.State.Health.Status}}' "$service") == healthy ]] || die 'Дождитесь состояния healthy рабочего диспетчера.'
+if [[ $mode == ask ]]; then
+  busy=$(docker ps --filter 'name=^/zomro-test-[0-9a-f]+$' --format '{{.Names}}')
+  [[ -z $busy ]] || die "Предыдущая проба ещё выполняется ($busy). Дождитесь окончания и проверьте --status."
+fi
 if [[ $mode == ask ]] && live test -e "$log"; then
-  echo 'Для этой версии уже есть журнал. Показываю результат без новой покупки.'
-  show_status
-  exit 0
+  last=$(live tail -n 1 "$log")
+  if [[ ! $last =~ ИТОГ=1\ ОЧЕРЕДЬ=[0-9]+$ ]]; then
+    echo 'Для этой версии уже есть журнал. Показываю результат без новой покупки.'
+    show_status
+    exit 0
+  fi
 fi
 
 echo "Проверяю $branch, версия $sha"
@@ -64,12 +71,12 @@ git -C "$repo" archive "$sha" dispatcher/src dispatcher/package.json |
 # Используем тот же zomroTest, что и CLI, с отдельным именем, журналом и контролем удаления.
 cat > "$work/app/trial.mjs" <<'NODE'
 import { randomUUID, createHash } from 'node:crypto';
-import { existsSync, appendFileSync, writeFileSync } from 'node:fs';
+import { existsSync, appendFileSync, writeFileSync, readFileSync, linkSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig } from './src/config.js';
 import { createState } from './src/state.js';
 import { createPlannedRotation } from './src/plannedRotation.js';
-import { createOrders } from './src/orders.js';
+import { createOrders, stalledServer } from './src/orders.js';
 import { createCloud } from './src/cloud.js';
 import { plain } from './src/zomro.js';
 import { orderTerms } from './src/zomroForm.js';
@@ -95,7 +102,16 @@ async function trial() {
   const path = join(dataDir, 'zomro-test-67d4e7b.log');
   const orders = createOrders(dataDir);
   const state = createState(dataDir);
-  const plan = createPlannedRotation({ config, state, storage: createState(dataDir, 'planned-rotation.json'), orders });
+  const plan = createPlannedRotation({ config, state, storage: createState(dataDir, 'planned-rotation.json'), orders,
+    currentIp: () => state.get('monitor')?.ip });
+  const protects = (provider, v) => plan.protects(provider, v) || state.get('rotation')?.server?.name === v.name;
+  const previousQueuedId = () => {
+    if (!existsSync(path)) return '';
+    const last = readFileSync(path, 'utf8').trimEnd().split('\n').at(-1);
+    const id = last.match(/^\[[^\]]+\] ИТОГ=1 ОЧЕРЕДЬ=(\d{1,12})$/)?.[1];
+    if (!id) throw Error('Пробный заказ уже запускался. Проверьте --status.');
+    return id;
+  };
   // cloud.order ещё раз открывает форму. Сверяем именно последний ответ
   // перед sok=ok, не меняя код проверяемой ветки и не повторяя запрос.
   let latestTerms;
@@ -120,8 +136,37 @@ async function trial() {
     if (next.enabled && config.autoProviders.length && next.orderAt <= Date.now() + 2 * buildTimeout + sshTimeout + 15 * 60000) {
       throw Error('Ожидание сборки и удаления может пересечься с плановой сменой.');
     }
-    const pending = orders.list().find(e => e.provider === 'zomro' && ['pending', 'test', 'migration'].includes(e.purpose));
-    if (pending) throw Error(`Остался незавершённый заказ ${pending.name}. Проверьте servers.`);
+  }
+  function checkOrders(servers, report) {
+    checkIdle();
+    const skipped = new Set();
+    const migration = state.get('migration');
+    for (const e of orders.list()) {
+      if (e.provider !== 'zomro' || !['pending', 'test', 'migration'].includes(e.purpose)) continue;
+      const v = e.purpose !== 'pending' && Number.isFinite(e.until) && e.until <= Date.now() && stalledServer(e, servers);
+      if (v && e.purpose === 'test' && orders.queueStalledTest(v, { protects })) {
+        out(`Зависший пробный VPS ${e.name} (id ${v.id}) перенесён в очередь на удаление.`);
+        continue;
+      }
+      // На старом диспетчере после неудачного переезда запись может не иметь ID.
+      // Не изменяем её и не управляем удалением такого VPS из пробного скрипта.
+      if (v && e.purpose === 'migration' && migration?.phase === 'failed' &&
+          migration.provider === e.provider && migration.server === e.name &&
+          (!migration.serverId || String(migration.serverId) === v.id) && !migration.ip && !protects(e.provider, v)) {
+        skipped.add(v.id);
+        if (report) out(`VPS ${e.name} (id ${v.id}) от неудачного переезда ещё собирается. Оставляю штатной уборке.`);
+        continue;
+      }
+      throw Error(`Остался незавершённый заказ ${e.name}. Проверьте servers.`);
+    }
+    const queued = orders.queue().filter(e => e.provider === 'zomro');
+    for (const v of servers) {
+      if (queued.some(e => e.id === v.id && (!e.name || e.name === v.name))) {
+        if (report) out(`VPS ${v.id} (${v.status}) уже в очереди на удаление. Тест его пропустит.`);
+      } else if (!skipped.has(v.id) && v.ours && /build|creat|pending|activat|install|processing|provision/i.test(v.status)) {
+        throw Error(`VPS ${v.id} ещё собирается и не стоит в очереди на удаление.`);
+      }
+    }
   }
   // --check только читает каталог, в том числе во время незавершённого старого теста.
   if (mode !== 'inspect') checkIdle();
@@ -129,14 +174,8 @@ async function trial() {
   out(`Баланс Zomro ${amount} ${currency}`);
   const before = await cloud.servers();
   out(`До заказа у Zomro серверов: ${before.length}, активных: ${before.filter(v => v.status === 'active').length}`);
+  if (mode !== 'inspect') checkOrders(before, true);
   const queued = new Set(orders.queue().filter(e => e.provider === 'zomro').map(e => e.id));
-  for (const v of before) {
-    if (queued.has(v.id)) out(`VPS ${v.id} (${v.status}) уже в очереди на удаление. Тест его пропустит.`);
-    else if (v.ours && /build|creat|pending|activat|install|processing/i.test(v.status)) {
-      if (mode === 'inspect') out(`VPS ${v.id} ещё собирается. Только проверка формы.`);
-      else throw Error(`VPS ${v.id} ещё собирается и не стоит в очереди на удаление.`);
-    }
-  }
   const form = await cloud.orderForm({ pricelist, datacenter, validate: true });
   const os = await cloud.pickOs({ pricelist, datacenter, form });
   const { ip, price, autoprolong } = form.terms;
@@ -145,7 +184,9 @@ async function trial() {
   out(`IPv4 ${ip.field}=${ip.key}, ОС ${os.name}, instances_os=${os.id} (${form.source}), ожидание сборки до ${buildTimeout / 60000} мин, SSH до ${sshTimeout / 60000} мин`);
   if (mode === 'inspect') return;
   if (currency !== 'EUR' || amount < Math.max(0.5, Number(price))) throw Error('Проверьте валюту и баланс Zomro.');
-  const fingerprint = terms => createHash('sha256').update(JSON.stringify([settings.user, pricelist, datacenter, os.id, terms])).digest('hex');
+  const retryId = previousQueuedId();
+  if (retryId) out(`Прошлый тест передал VPS ${retryId} в очередь. Для новой покупки потребуется отдельное BUY.`);
+  const fingerprint = terms => createHash('sha256').update(JSON.stringify([settings.user, pricelist, datacenter, os.id, terms, retryId])).digest('hex');
   const offer = fingerprint(form.terms);
   if (mode === 'check') { console.log('OFFER=' + offer); return; }
   if (mode !== 'run' || offer !== approved) throw Error('После подтверждения изменились условия заказа. Покупки не было.');
@@ -154,9 +195,15 @@ async function trial() {
   let id;
   const testCloud = {
     ...cloud,
-    order: (_, reserve) => cloud.order({ name, os: os.id }, (wanted, terms) => {
-      checkIdle();
+    order: (_, reserve) => cloud.order({ name, os: os.id }, (wanted, terms, servers) => {
+      checkOrders(servers, false);
       if (terms.os !== os.id || !latestTerms || fingerprint(latestTerms) !== approved) throw Error('Условия в последней форме изменились. Покупки не было.');
+      if (retryId) {
+        if (previousQueuedId() !== retryId) throw Error('Предыдущий заказ изменился. Покупки не было.');
+        // Создание ссылки без перезаписи допускает только один повтор с этим ID.
+        linkSync(path, path + '.' + retryId);
+        unlinkSync(path);
+      }
       // Единственный допуск к оплате даже при двух одновременных запусках.
       writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
       logFile = path;
@@ -175,7 +222,7 @@ async function trial() {
       return cloud.removeWhenReady(target, options);
     }
   };
-  const result = await zomroTest({ cloud: testCloud, orders, run, out, notify: async text => out(text),
+  const result = await zomroTest({ cloud: testCloud, orders, protects, run, out, notify: async text => out(text),
     buildTimeoutMs: buildTimeout, sshTimeoutMs: sshTimeout });
   const after = await cloud.servers();
   const previous = before.filter(v => v.status === 'active' && !queued.has(v.id));
@@ -190,7 +237,7 @@ try {
   if (logFile) out('ИТОГ=0');
 } catch (err) {
   out(err.code === 'EEXIST' ? 'Пробный заказ уже запускался.' : err.message);
-  if (logFile) out('ИТОГ=1');
+  if (logFile) out(err.queuedTest ? `ИТОГ=1 ОЧЕРЕДЬ=${err.queuedTest.id}` : 'ИТОГ=1');
   process.exitCode = 1;
 }
 NODE
@@ -214,7 +261,11 @@ read -r -p 'Для покупки введите BUY, для выхода наж
 [[ $answer == BUY ]] || { echo 'Покупка отменена.'; exit 0; }
 [[ $(compose ps --status running -q dispatcher) == "$service" ]] || die 'Рабочий диспетчер был перезапущен. Запустите проверку заново.'
 container=$(trial -d --name "$name" dispatcher node trial.mjs run "$offer")
-echo "Тест запущен в фоне. После разрыва SSH: bash /root/test-zomro-branch.sh --status"
+echo "Тест запущен в фоне. После разрыва SSH: bash $0 --status"
 if docker logs -f "$container"; then show_status streamed; else show_status; fi
-live tail -n 1 "$log" | grep -q 'ИТОГ=0$' || die 'Успех не подтверждён. Проверьте журнал и список VPS, не повторяйте покупку.'
+last=$(live tail -n 1 "$log")
+if [[ $last =~ ИТОГ=1\ ОЧЕРЕДЬ=([0-9]+)$ ]]; then
+  die "VPS ${BASH_REMATCH[1]} в очереди на удаление. Автоматической покупки нет. Новая проба потребует BUY."
+fi
+[[ $last == *ИТОГ=0 ]] || die 'Успех не подтверждён. Проверьте журнал и список VPS, не повторяйте покупку.'
 echo 'Тест завершён успешно.'

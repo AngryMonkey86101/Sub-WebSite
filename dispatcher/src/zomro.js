@@ -3,6 +3,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const DEFAULT_URL = 'https://api.zomro.com/';
+export const isZomroBuilding = status => /^(building|creating|provisioning|installing|pending)$/i.test(status ?? '');
 const READ_FIELDS = new Map([
   ['instances', []], ['subaccount', []], ['instances.order', ['period', 'datacenter']],
   ['instances.order.param', ['period', 'datacenter', 'pricelist', 'sv_field']],

@@ -5,7 +5,7 @@ import { zomroTest } from '../src/zomroTest.js';
 import { loadConfig, ConfigError } from '../src/config.js';
 import { createOrders } from '../src/orders.js';
 import { main } from '../src/cli.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -335,28 +335,73 @@ test('сервер не собрался вовремя: Zomro не даёт у�
   assert.equal(z.servers.some((s) => s.servername.startsWith(PREFIX)), false, 'сервер удалён после сборки');
   assert.deepEqual(notes, []);
 
-  // не собрался и за второй срок — сообщение: удалит служба
+  // С учётом заказов сразу передаём его в очередь без второго ожидания сборки.
   const stuck = fakeZomro({ activateAfter: 1e9, busyWhileCreating: true });
   const dir = mkdtempSync(join(tmpdir(), 'dispatcher-orders-'));
   try {
     const cloud2 = createCloud({ settings, fetch: stuck.fetch, now, wait });
     const orders = createOrders(dir, { now });
+    const started = clock;
     await assert.rejects(
       zomroTest({ cloud: cloud2, run: async () => ({ code: 0, stdout: Buffer.alloc(0), stderr: '' }), notify: async (t) => notes.push(t), orders, out: () => {}, now, wait, tcp: async () => true, buildTimeoutMs: 10 * 60000 }),
-      /Услуга не активна/
+      err => err.queuedTest?.id === '7300000' && /не собрался за 10 мин/.test(err.message)
     );
-    assert.match(notes.at(-1), /всё ещё собирается, Zomro не даёт его удалить\. Диспетчер удалит его сам/);
+    assert.equal(clock - started, 10 * 60000);
+    assert.match(notes.at(-1), /в очереди на удаление/);
+    assert.deepEqual(stuck.deleted, []);
     const [entry] = orders.list();
+    assert.equal(entry.purpose, 'manual');
+    assert.equal(entry.id, '7300000');
+    assert.deepEqual(orders.list(), orders.queue());
     // уборка: пока собирается — молча ждёт; собрался — удаляет
     clock = entry.until + 1;
     const before = notes.length;
     assert.deepEqual((await orders.sweep({ cloud: cloud2, notify: async (t) => notes.push(t) })).removed, []);
     assert.equal(notes.length, before, 'пока собирается — без сообщений');
     stuck.servers.find((s) => s.servername === entry.name).instance_status = 'active';
-    assert.deepEqual((await orders.sweep({ cloud: cloud2, notify: async (t) => notes.push(t) })).removed, [entry.name]);
+    assert.deepEqual((await orders.sweep({ cloud: cloud2, notify: async (t) => notes.push(t) })).removed, [`${entry.name} (id ${entry.id})`]);
+    assert.deepEqual(stuck.deleted, [entry.id]);
+    assert.deepEqual(orders.list(), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('уборка переносит только просроченный тест Zomro с подтверждённым ID и не теряет запись при сбое', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'expired-zomro-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const orders = createOrders(dir);
+  const name = 'family-vpn-test-expired';
+  const s = { provider: 'zomro', id: '888', name, status: 'building', ours: true };
+  const servers = [s];
+  const deleted = [];
+  const cloud = { servers: async () => servers, remove: async id => deleted.push(id) };
+  const sweep = protects => orders.sweep({ cloud, protects, notify: async () => {} });
+  orders.track(name, { provider: 'zomro', id: s.id, until: Date.now() - 1 });
+  const [entry] = orders.list();
+  await sweep(() => true);
+  assert.deepEqual(orders.list(), [entry]);
+  servers.push({ ...s, id: '777' });
+  await sweep();
+  assert.deepEqual(orders.list(), [entry]);
+  servers.pop();
+  // Сбой создания записи очереди не должен снять блокировку старого теста.
+  const collision = join(dir, 'orders', 'manual-zomro-888.json');
+  mkdirSync(collision);
+  assert.throws(() => orders.queueStalledTest(s));
+  assert.deepEqual(orders.list(), [entry]);
+  rmSync(collision, { recursive: true });
+  assert.deepEqual((await sweep()).waiting, [name]);
+  assert.deepEqual(orders.list(), orders.queue());
+  assert.equal(orders.queue()[0].id, s.id);
+  s.name = 'family-vpn-different';
+  s.status = 'active';
+  await sweep();
+  assert.deepEqual(deleted, []);
+  s.name = name;
+  await sweep();
+  assert.deepEqual(deleted, [s.id]);
+  assert.deepEqual(orders.list(), []);
 });
 
 test('tariffs: тарифы всех дата-центров с ценой за день и наличием; ничего не заказывает', async () => {

@@ -582,10 +582,10 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
     case 'zomro-test': {
       const { name, cloud, settings } = command === 'zomro-test' ? pick('zomro') : pick();
       if (!argv.includes('--yes')) {
-        out(`Пробный заказ: сервер у ${NAMES[name]} будет заказан по выбранному тарифу, проверен и сразу удалён.\nСтоит несколько центов с баланса. Если уверены: ${command} --yes${command === 'cloud-test' ? ' [--provider aeza]' : ''}`);
+        out(`Пробный заказ: после проверки сервера у ${NAMES[name]} диспетчер запросит его удаление. До удаления возможны списания.\nДля подтверждения выполните ${command} --yes${command === 'cloud-test' ? ' [--provider aeza]' : ''}`);
         return 2;
       }
-      const r = await zomroTest({ cloud, run: d.run, notify: d.notify, orders: d.orders, cancel: d.cancel, out, buildTimeoutMs: settings.buildTimeout, sshTimeoutMs: settings.sshTimeout });
+      const r = await zomroTest({ cloud, run: d.run, notify: d.notify, orders: d.orders, protects: d.planned.protects, cancel: d.cancel, out, buildTimeoutMs: settings.buildTimeout, sshTimeoutMs: settings.sshTimeout });
       await d.notify(r.ok ? `Пробный заказ у ${NAMES[name]} прошёл: сервер заказан, активирован, вход по паролю работает, сервер удалён.` : `⚠️ Пробный заказ у ${NAMES[name]}: сервер удалён не до конца — проверьте кабинет.`);
       return r.ok ? 0 : 1;
     }
