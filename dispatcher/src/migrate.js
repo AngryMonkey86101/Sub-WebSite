@@ -2,9 +2,9 @@ import { mkdirSync, readFileSync, writeFileSync, rmSync, statSync } from 'node:f
 import { basename, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { tcpOpen } from './zomroTest.js';
-import { serverName } from './cloud.js';
+import { serverName, ZomroBuildTimeout } from './cloud.js';
 import { stopper, CancelledError } from './cancel.js';
-import { chooseTariff } from './tariffPick.js';
+import { chooseTariff, MAX_MIGRATION_ORDERS, ZOMRO_BUILD_LIMIT_MS } from './tariffPick.js';
 import { rotationKey } from './plannedRotation.js';
 import { createMigrationLog } from './migrationLog.js';
 import { msk } from './schedule.js';
@@ -249,20 +249,28 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
   let only = null;
   const providerList = () => (only ?? config.providers).filter((name) => clouds[name]);
 
-  // Заказ у хостеров по порядку CLOUD_ORDER: у одного сервер не собрался (или нет денег) —
-  // заказ удаляется, и очередь следующего. Zomro, бывает, собирает часами — запасной хостер спасает.
+  // Общий счётчик на весь переезд, включая запасного хостера. После подтверждённого
+  // зависания Zomro сначала пробуем другой тариф в том же дата-центре.
   async function orderServer({ planned = false } = {}) {
     const errors = [];
     const list = providerList();
     const pending = orders.list().find((e) => e.purpose === 'pending' && list.includes(e.provider) && e.until > now());
     if (pending) throw new MigrationError(`итог заказа ${pending.name} у ${NAMES[pending.provider]} неизвестен. Проверьте кабинет хостера. Повторный заказ остановлен.`);
-    for (const name of list) {
+    const attempts = list.map(name => ({ name }));
+    // Учитываем и отмену, отправленную во время подбора второго тарифа.
+    const stop = stopper(cancel, now());
+    let count = 0;
+    while (attempts.length && count < MAX_MIGRATION_ORDERS) {
+      const { name, stalled } = attempts.shift();
       const cloud = clouds[name];
       const settings = config[name];
+      const buildLimitMs = name === 'zomro' ? ZOMRO_BUILD_LIMIT_MS : undefined;
+      const timeoutMs = Math.max(settings.buildTimeout, buildLimitMs ?? 0);
       let ordered = null;
       let submitted = null;
       let confirmedId = null;
       try {
+        stop();
         const { amount, currency } = await cloud.balance();
         if (amount < 1) throw new MigrationError(`на балансе ${amount} ${currency} — пополните хотя бы до 2 EUR`);
         // имя — уникальное: заказ у прежнего хостера мог остаться в учёте с тем же временем
@@ -271,37 +279,49 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         // выбранный тариф сейчас заказать нельзя — следующий по цене в том же дата-центре
         let extra = {};
         if (typeof cloud.tariffs === 'function' && typeof cloud.check === 'function') {
-          const pick = await chooseTariff({ provider: name, cloud, settings });
+          const pick = await chooseTariff({ provider: name, cloud, settings, stalled });
           if (pick.warning) say(`  ⚠ ${NAMES[name]}: ${pick.warning}`);
           if (name === 'zomro' && pick.os) extra.os = pick.os;
           if (name === 'zomro' && Number.isFinite(pick.tariff?.perDay)) journal.write(`Zomro — цена в каталоге: ${pick.tariff.perDay} EUR за день`);
           if (pick.changed) {
             const t = pick.tariff;
             extra = { [name === 'aeza' ? 'product' : 'pricelist']: t.pricelist, ...(pick.os ? { os: pick.os } : {}) };
-            say(`  Выбранный тариф у ${NAMES[name]} сейчас заказать нельзя (${pick.skipped.join('; ')}) — заказываю ${t.name} (${t.price}) в том же дата-центре`);
-            await notify(`ℹ️ Тариф у ${NAMES[name]} сейчас заказать нельзя (${pick.skipped[0]}) — для переезда беру ${t.name}, ${t.price}. Выбранный тариф в настройках не меняю.`);
+            if (stalled) {
+              const change = `Zomro: меняю тариф ${stalled} на ${t.pricelist} (${t.name}, ${t.price}) в том же дата-центре. Заказ ${count + 1} из ${MAX_MIGRATION_ORDERS}.`;
+              say(change);
+              await notify(`⚠️ ${change} Настройки остаются прежними.`);
+            } else {
+              say(`  Выбранный тариф у ${NAMES[name]} сейчас заказать нельзя (${pick.skipped.join('; ')}) — заказываю ${t.name} (${t.price}) в том же дата-центре`);
+              await notify(`ℹ️ Тариф у ${NAMES[name]} сейчас заказать нельзя (${pick.skipped[0]}) — для переезда беру ${t.name}, ${t.price}. Выбранный тариф в настройках не меняю.`);
+            }
           }
         }
-        const tracking = { until: now() + settings.buildTimeout + settings.sshTimeout + 2 * HOUR, purpose: 'migration', provider: name };
+        if (stalled && (!extra.pricelist || extra.pricelist === stalled)) throw new MigrationError('Другой тариф Zomro не найден');
+        stop();
+        const tracking = { until: now() + timeoutMs + settings.sshTimeout + 2 * HOUR, purpose: 'migration', provider: name };
         if (planned && name !== 'zomro') {
           // Запись переживёт обрыв сразу после принятия заказа хостером.
           orders.track(wanted, tracking);
           submitted = wanted;
         }
-        journal.write(`Заказ ${wanted} — ${NAMES[name]}, тариф ${extra.product ?? extra.pricelist ?? settings.product ?? settings.pricelist}, дата-центр ${settings.datacenter ?? 'по тарифу'}`);
+        const tariff = extra.product ?? extra.pricelist ?? settings.product ?? settings.pricelist;
+        // Считаем вызов заказа заранее: даже при обрыве нельзя превысить лимит.
+        count++;
+        journal.write(`Заказ ${count}/${MAX_MIGRATION_ORDERS} ${wanted} — ${NAMES[name]}, тариф ${tariff}, дата-центр ${settings.datacenter ?? 'по тарифу'}`);
         ordered = await cloud.order({ name: wanted, ...extra }, (orderName, terms) => {
+          stop();
           orders.reserve(orderName, { ...tracking, ...terms });
           submitted = orderName;
         });
         journal.hide(ordered.password);
         if (!submitted || name !== 'zomro') orders.track(ordered.name, tracking);
         if (submitted && submitted !== ordered.name) orders.done(submitted);
-        phase('building', { server: ordered.name, provider: name });
+        phase('building', { server: ordered.name, provider: name, orderNumber: count, tariff, serverId: null, ip: null });
         if (ordered.warning) say(`  ⚠ ${NAMES[name]}: ${ordered.warning}. Проверяю список VPS без повторного заказа.`);
-        say(`Запрос на ${ordered.name} у ${NAMES[name]}, жду сборку до ${Math.round(settings.buildTimeout / MIN)} мин (отменить ожидание — меню, «Переезд сейчас»)`);
-        const stop = stopper(cancel, now());
+        say(`Заказ ${count}/${MAX_MIGRATION_ORDERS}: ${ordered.name} у ${NAMES[name]}, тариф ${tariff}, жду сборку до ${(buildLimitMs ?? settings.buildTimeout) / MIN} мин (отменить ожидание — меню, «Переезд сейчас»)`);
         const built = await cloud.waitFor(ordered.name, {
-          timeoutMs: settings.buildTimeout,
+          timeoutMs,
+          buildLimitMs,
           shouldStop: stop,
           expected: ordered.expected,
           onFound: (s) => {
@@ -337,16 +357,35 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           }
           orders.done(submitted);
         }
-        if (err instanceof CancelledError && ordered) {
+        const next = count < MAX_MIGRATION_ORDERS ? attempts[0]?.name : null;
+        if (err instanceof CancelledError) {
+          if (!ordered) {
+            if (err.mode === 'abort' || !next) throw new MigrationError('переезд отменён до заказа следующего VPS');
+            continue;
+          }
           // собирающийся сервер удалить нельзя — в очередь на удаление: служба удалит после сборки
           const r = await orders.abandon({ cloud, provider: name, name: ordered.name });
           say(r.queued ? `  ${ordered.name} (id ${r.id}) — в очереди на удаление` : `  ${ordered.name} ещё не виден у ${NAMES[name]} — уборка удалит его, когда появится`);
-          if (err.mode === 'abort' || name === list.at(-1)) throw new MigrationError(`переезд отменён: ожидание сборки у ${NAMES[name]} прервано по вашей просьбе`);
-          await notify(`⏭ Ожидание сборки у ${NAMES[name]} отменено — заказываю у следующего хостера: ${NAMES[list[list.indexOf(name) + 1]]}.`);
+          if (err.mode === 'abort' || !next) throw new MigrationError(`переезд отменён: ожидание сборки у ${NAMES[name]} прервано по вашей просьбе`);
+          await notify(`⏭ Ожидание сборки у ${NAMES[name]} отменено — заказываю у следующего хостера: ${NAMES[next]}.`);
           continue;
         }
         if (ordered && (err.unconfirmed || (name === 'zomro' && submitted && !confirmedId))) {
           throw new MigrationError(`итог заказа ${ordered.name} у ${NAMES[name]} неизвестен: ${err.message}. Проверьте кабинет хостера. Запись оставлена для уборки.`);
+        }
+        if (name === 'zomro' && err instanceof ZomroBuildTimeout) {
+          const vps = err.server;
+          if (!vps.ours || vps.id !== confirmedId || vps.name !== ordered?.name || !vps.pricelist) {
+            throw new MigrationError('Не удалось подтвердить VPS для смены тарифа. Проверьте кабинет Zomro.');
+          }
+          // Zomro обычно запрещает удаление во время сборки. Сначала сохраняем
+          // очередь по id, затем освобождаем запись заказа и только потом платим.
+          orders.enqueue({ provider: name, id: vps.id, name: vps.name });
+          orders.done(vps.name);
+          say(`  ${vps.name} (id ${vps.id}, тариф ${vps.pricelist}) — в очереди на удаление`);
+          await notify(`⚠️ Zomro: ${err.message}. Тариф ${vps.pricelist}. VPS в очереди на удаление. Пока идёт сборка, удаление недоступно и возможны списания.`);
+          if (count < MAX_MIGRATION_ORDERS) attempts.unshift({ name, stalled: vps.pricelist });
+          continue;
         }
         if (ordered) {
           const target = (await cloud.servers().catch(() => [])).find((x) => x.name === ordered.name && (!confirmedId || x.id === confirmedId));
@@ -360,10 +399,11 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
             }
           }
         }
-        if (name !== list.at(-1)) await notify(`⚠️ ${NAMES[name]} не дала сервер (${err.message}) — заказываю у следующего хостера: ${NAMES[list[list.indexOf(name) + 1]]}.`);
+        if (next) await notify(`⚠️ ${NAMES[name]} не дала сервер (${err.message}) — заказываю у следующего хостера: ${NAMES[next]}.`);
       }
     }
-    throw new MigrationError(`ни один хостер не дал сервер — ${errors.join('; ')}`);
+    const limit = count >= MAX_MIGRATION_ORDERS ? `. Достигнут лимит заказов за переезд (${count}/${MAX_MIGRATION_ORDERS})` : '';
+    throw new MigrationError(`ни один хостер не дал сервер — ${errors.join('; ')}${limit}`);
   }
 
   // --- переезд ---

@@ -48,6 +48,15 @@ test('тариф: выбранный распродан — ближайший �
   assert.ok(!cloud.checked.includes('8235'), 'другой дата-центр не трогаем');
 });
 
+test('смена тарифа: исключаем все копии фактически зависшего тарифа, даже если он сам был заменой', async () => {
+  const cloud = cloudWith(['7864']);
+  cloud.tariffs = async () => [...LIST, T('8100', 0.4)];
+  const r = await chooseTariff({ provider: 'zomro', cloud, settings, stalled: '8100' });
+  assert.equal(r.tariff.pricelist, '7999');
+  assert.deepEqual(cloud.checked, ['7999']);
+  await assert.rejects(chooseTariff({ provider: 'zomro', cloud: cloudWith([], { fail: true }), settings, stalled: '8100' }), /ETIMEDOUT/);
+});
+
 test('тариф: в дата-центре ничего нельзя — ошибка (переезд пойдёт к следующему хостеру)', async () => {
   const cloud = cloudWith(['7864', '8100', '7999', '7920', '7000']);
   await assert.rejects(chooseTariff({ provider: 'zomro', cloud, settings }), /в дата-центре Netherlands-3 сейчас нельзя заказать ни один тариф: T7864[\s\S]* и ещё 1/);

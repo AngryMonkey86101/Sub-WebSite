@@ -1,6 +1,7 @@
 import { loadConfig, ConfigError } from './config.js';
 import { createDispatcher, keysHelp } from './app.js';
 import { zomroTest } from './zomroTest.js';
+import { MAX_MIGRATION_ORDERS, ZOMRO_BUILD_LIMIT_MS } from './tariffPick.js';
 import { msk, span, ago, lastMove } from './schedule.js';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { abandonMigration } from './hang.js';
@@ -271,7 +272,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       d.cancel.request(mode);
       if (building) {
         const rest = config.providers.slice(config.providers.indexOf(m.provider ?? config.providers[0]) + 1);
-        out(mode === 'abort' || !rest.length
+        out(mode === 'abort' || !rest.length || m.orderNumber >= MAX_MIGRATION_ORDERS
           ? `✓ Переезд будет отменён в течение 15 секунд: заказ ${m.server ?? ''} — в очередь на удаление, старый сервер не трогали`
           : `✓ Ожидание сборки у ${NAMES[m.provider] ?? m.provider} будет отменено в течение 15 секунд: заказ ${m.server ?? ''} — в очередь на удаление, следующий хостер — ${NAMES[rest[0]]}`);
       } else {
@@ -373,7 +374,9 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       out(`Цена: ${t.price}${t.discount && t.was ? ` (скидка ${t.discount}, было ${t.was})` : ''}${t.available ? '' : ' — нет в наличии!'}`);
       if (name === 'aeza') out(`Оплата: ${settings.term}`);
       out(`Образ ОС: ${settings.os || 'Ubuntu 24.04 — подберётся при заказе'}`);
-      out(`Ожидание сборки: до ${Math.round(settings.buildTimeout / 60000)} мин, SSH — до ${Math.round(settings.sshTimeout / 60000)} мин`);
+      if (name === 'zomro') out(`При переезде смена тарифа после ${ZOMRO_BUILD_LIMIT_MS / 60000} мин сборки. Всего до ${MAX_MIGRATION_ORDERS} заказов на переезд.`);
+      const timeout = name === 'zomro' ? Math.max(ZOMRO_BUILD_LIMIT_MS, settings.buildTimeout) : settings.buildTimeout;
+      out(`Общий срок ожидания ответа о готовности VPS при переезде — до ${Math.round(timeout / 60000)} мин, SSH — до ${Math.round(settings.sshTimeout / 60000)} мин`);
       return 0;
     }
     case 'tariff-check': {
@@ -501,6 +504,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       const phases = { start: 'начало', building: 'хостер собирает сервер', ssh: 'жду SSH на новом сервере', prepare: 'подготовка нового сервера', prepared: 'новый сервер готов, жду времени смены', freeze: 'заморозка старого', finish: 'перенос портала и имён', verify: 'проверка из РФ', done: '✓ закончен', failed: '✗ не удался' };
       out(`Переезд ${m.reason ?? ''}: ${phases[m.phase] ?? m.phase}`);
       out(`Начат: ${msk(m.startedAt)}${m.finishedAt ? `, закончен: ${msk(m.finishedAt)}` : `, обновлён: ${msk(m.updatedAt)}`}`);
+      if (m.orderNumber) out(`Заказ ${m.orderNumber} из ${MAX_MIGRATION_ORDERS}, ${NAMES[m.provider]}, тариф ${m.tariff}`);
       if (m.server) out(`Новый сервер: ${m.server}${m.ip ? `, IP ${m.ip}` : ''}`);
       if (m.error) out(`Ошибка: ${m.error}`);
       return 0;

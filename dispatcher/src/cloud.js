@@ -24,6 +24,15 @@ const PREFIX = 'family-vpn-';
 const notReady = (err) => /не активн|not active|inactive/i.test(String(err?.message ?? ''));
 const NAME = /^family-vpn-[a-z0-9-]{1,40}$/;
 
+// Только свежий ответ о продолжающейся сборке разрешает сменить тариф.
+// Отсутствие VPS в списке, отказ API и тайм-аут SSH сюда не попадают.
+class ZomroBuildTimeout extends ZomroError {
+  constructor(server, limitMs) {
+    super(`VPS ${server.name} (id ${server.id}) не собрался за ${limitMs / 60000} мин, состояние: ${server.status}`);
+    this.server = server;
+  }
+}
+
 // Пароль root нового сервера: 24 символа — строчные, заглавные, цифры и спецсимволы (не меньше
 // двух). Zomro требует минимум 12 символов и хотя бы по одной строчной, заглавной, цифре и
 // спецсимволу; если пароль не подходит, сервер не собирается, а висит «в сборке» без ошибки
@@ -160,25 +169,32 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
 
   // Ждать, пока заказанный сервер станет активным и получит IPv4. Zomro собирает долго — предел
   // по умолчанию из настроек (ZOMRO_BUILD_MIN). progress — раз в reportMs: сколько ждём и состояние.
-  async function waitFor(name, { timeoutMs = settings.buildTimeout ?? 90 * 60000, everyMs = 15000, reportMs = 5 * 60000, progress, shouldStop, expected, onFound } = {}) {
+  async function waitFor(name, { timeoutMs = settings.buildTimeout ?? 90 * 60000, everyMs = 15000, reportMs = 5 * 60000, progress, shouldStop, expected, onFound, buildLimitMs } = {}) {
     const started = now();
     const deadline = started + timeoutMs;
+    const buildDeadline = buildLimitMs ? Math.min(started + buildLimitMs, deadline) : Infinity;
+    // Если общий предел совпал с порогом смены тарифа, один раз уточняем
+    // статус на границе. За последний интервал опроса VPS мог уже ожить.
+    let finalCheck = buildDeadline === deadline;
     let reported = started;
     let seen = null;
+    let present = false;
     let failure = null;
     let retryAt = started;
-    while (now() < deadline) {
+    while (now() < deadline || finalCheck) {
+      const last = now() >= deadline;
+      if (last) finalCheck = false;
       let matches = [];
       if (now() < retryAt) {
         shouldStop?.(); // даже при длинном Retry-After поддерживаем отмену и отчёт о ходе
       } else {
         try {
-          matches = (await servers({ deadline, shouldStop })).filter((s) => s.name === name);
+          matches = (await servers({ deadline: last ? now() + 30000 : deadline, shouldStop })).filter((s) => s.name === name);
           failure = null;
         } catch (err) {
           if (!(err instanceof ZomroError)) throw err; // в том числе отмена оператором
           if (!err.temporary) {
-            err.unconfirmed = !seen;
+            err.unconfirmed = Boolean(buildLimitMs) || !seen;
             throw err;
           }
           failure = err;
@@ -186,6 +202,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
         }
       }
       const [found] = matches;
+      present = Boolean(found);
       if (found) {
         if (matches.length > 1 || !/^\d+$/.test(found.id) || (seen && seen.id !== found.id) ||
             (expected && (found.pricelist !== String(expected.pricelist) || found.datacenter !== String(expected.datacenter)))) {
@@ -199,18 +216,23 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
           trace(`Zomro instances — VPS ${found.id}, цена: ${cost ? cost + ' EUR / День' : 'суточная цена не распознана'}${differs ? ' (отличается от формы)' : ''}`);
           return found;
         }
+        if (now() >= buildDeadline && /^(building|creating|provisioning|installing|pending)$/i.test(found.status)) {
+          shouldStop?.();
+          throw new ZomroBuildTimeout(found, buildDeadline - started);
+        }
       }
       if (progress && now() - reported >= reportMs) {
         reported = now();
         progress({ minutes: Math.round((now() - started) / 60000), status: failure?.message ?? (found ? found.status ?? '?' : 'ещё нет в списке') });
       }
-      const delay = Math.min(everyMs, deadline - now());
+      const at = now();
+      const delay = Math.min(everyMs, deadline - at, at < buildDeadline ? buildDeadline - at : Infinity);
       if (delay > 0) await wait(delay);
     }
     const minutes = Math.round(timeoutMs / 60000);
     const message = seen ? `Сервер ${name} не стал активным за ${minutes} мин (состояние: ${seen.status ?? '?'})`
       : `Сервер ${name} не появился в списке за ${minutes} мин — проверьте заказ и баланс в кабинете Zomro`;
-    throw Object.assign(new ZomroError(message + (failure ? `. ${failure.message}` : '')), { unconfirmed: !seen });
+    throw Object.assign(new ZomroError(message + (failure ? `. ${failure.message}` : '')), { unconfirmed: !seen || Boolean(buildLimitMs && (!present || !seen.status)) });
   }
 
   // Удалить сервер. Только свои (имя с PREFIX) — или явно разрешённый (allow: id прежнего
@@ -408,4 +430,4 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
   return { provider: 'zomro', servers, server, balance, order, waitFor, remove, removeWhenReady, tariffs, osImages, orderForm, orderFormRaw, pickOs, check, listsOf, fieldsOf: fieldsList };
 }
 
-export { createCloud, newPassword, strongPassword, serverName, shape, notReady, parsePrice, PREFIX };
+export { createCloud, newPassword, strongPassword, serverName, shape, notReady, parsePrice, PREFIX, ZomroBuildTimeout };

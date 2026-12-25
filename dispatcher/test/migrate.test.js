@@ -10,6 +10,8 @@ import { createState } from '../src/state.js';
 import { ensureKeys } from '../src/keys.js';
 import { createOrders } from '../src/orders.js';
 import { createMigration } from '../src/migrate.js';
+import { createCloud } from '../src/cloud.js';
+import { createCancel } from '../src/cancel.js';
 import { rotationKey } from '../src/plannedRotation.js';
 import { run as realRun } from '../src/run.js';
 import { createTar } from '../../server/src/tar.js';
@@ -140,7 +142,7 @@ async function world(name, { oldOurs = false, probe = 'up', freeze = 'direct', f
     return { code: 0, stdout: Buffer.from(/git -C/.test(script) ? 'abc1234 последний коммит\n' : ''), stderr: '' };
   };
   const lookup = async (host) => ({ address: namesMoved && (host === config.portalHost || vpnSynced) ? NEW_IP : OLD_IP });
-  const createWorker = () => createMigration({ config, keys, state, plannedState, clouds: { zomro: cloud }, backups, monitor, orders, notify: async (t) => log.notes.push(t), run, lookup, now, wait, tcp: async () => true, out: (l) => log.out.push(l) });
+  const createWorker = (overrides = {}) => createMigration({ config, keys, state, plannedState, clouds: { zomro: cloud }, backups, monitor, orders, notify: async (t) => log.notes.push(t), run, lookup, now, wait, tcp: async () => true, out: (l) => log.out.push(l), ...overrides });
   return { config, keys, state, plannedState, orders, log, migration: createWorker(), createWorker, dataDir, plainLatest, plainFinal, now, wait };
 }
 
@@ -329,6 +331,128 @@ test('переезд: выбранный тариф распродан — за�
   w = await world('tariff-none', { soldout: [w.config.zomro.pricelist, '8100', '7920'], fakeAge: true });
   await assert.rejects(w.migration.migrate(), /ни один хостер не дал сервер — Zomro: в дата-центре Netherlands-3 сейчас нельзя заказать ни один тариф/);
   assert.equal(w.log.orders.length, 0, 'ничего не заказано — деньги и 90 минут не потрачены');
+});
+
+// Настоящие выбор тарифа, заказ, опрос Zomro и очередь удаления. Часы и ответы API — тестовые.
+const twenty = 20 * 60000;
+async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false, single = false, cancelRetry = false, offline = false } = {}) {
+  const w = await world(name, { fakeAge: true });
+  const { config, now, wait, orders } = w;
+  config.zomro.pricelist = '7920';
+  config.aeza = { product: '41', buildTimeout: twenty, sshTimeout: twenty };
+  config.providers = aezaFirst ? ['aeza', 'zomro'] : ['zomro', 'aeza'];
+  const cancel = createCancel(w.dataDir, { now });
+  const paid = [];
+  const removed = [];
+  const instances = [];
+  const fetch = async (_, { body }) => {
+    const reply = doc => Response.json({ doc });
+    switch (body.get('func')) {
+      case 'subaccount': return reply({ elem: { balance: '5 EUR' } });
+      case 'instances':
+        if (offline && instances.length && now() >= instances[0].at + twenty) {
+          throw Object.assign(new Error('DNS'), { code: 'EAI_AGAIN' });
+        }
+        return reply({ elem: instances.map((v, i) => now() - v.at >= readyAfter[i]
+          ? { ...v, instance_status: 'active', ip: NEW_IP } : v) });
+      case 'instances.order.param': {
+        const tariff = body.get('pricelist');
+        if (!body.has('sok')) {
+          if (cancelRetry && instances.length) cancel.request('abort');
+          return reply({ slist: [
+            { name: 'addon_1', val: { key: '2', value: 'IPv4' } },
+            { name: 'autoprolong', val: { key: '-50', value: '0.36 EUR за день' } },
+            { name: 'instances_os', val: { key: `os-${tariff}`, value: 'Ubuntu 24.04' } }
+          ] });
+        }
+        paid.push({ tariff, os: body.get('instances_os'), at: now(), queued: orders.queue().map(q => q.id) });
+        instances.push({ id: String(8001 + instances.length), servername: body.get('servername'), instance_status: 'building',
+          datacenter: body.get('datacenter'), pricelist_id: tariff, at: now() });
+        return reply({ ok: 'ok' });
+      }
+      case 'instances.delete': removed.push(body.get('elid')); return reply({ ok: 'ok' });
+      default: throw Error('неожиданный вызов API');
+    }
+  };
+  const zomro = createCloud({ settings: config.zomro, now, wait, fetch });
+  zomro.tariffs = async () => (single ? ['7920'] : ['7920', '7864', '8100']).map((pricelist, i) => ({
+    pricelist, name: `T${pricelist}`, datacenter: '17', price: `${0.31 + i * 0.05} EUR за день`, perDay: 0.31 + i * 0.05, available: true
+  }));
+  const aeza = {
+    servers: async () => [], balance: async () => ({ amount: 5, currency: 'EUR' }),
+    order: async () => { paid.push({ tariff: 'aeza' }); throw Object.assign(Error('нет мест'), { status: 400 }); }
+  };
+  const worker = () => w.createWorker({ clouds: { zomro, aeza }, cancel });
+  return { ...w, worker, paid, instances, removed, zomro };
+}
+
+test('переезд: через 20 минут первый VPS в очереди до второй оплаты, новый тариф и образ, настройки прежние', async () => {
+  const w = await delayedVps('switch-build');
+  const result = await w.worker().migrate();
+  assert.equal(result.server.id, '8002');
+  assert.deepEqual(w.paid.map(p => [p.tariff, p.os, p.queued]), [['7920', 'os-7920', []], ['7864', 'os-7864', ['8001']]]);
+  assert.equal(w.paid[1].at - w.paid[0].at, twenty);
+  assert.notEqual(w.instances[0].servername, w.instances[1].servername);
+  assert.equal(w.config.zomro.pricelist, '7920');
+  assert.equal(w.state.get('migration').orderNumber, 2);
+  assert.match(history(w), /в очереди на удаление[\s\S]*меняю тариф 7920 на 7864[\s\S]*Заказ 2\/2/);
+  assert.ok(w.log.notes.some(line => line.includes('меняю тариф 7920 на 7864')));
+  assert.deepEqual(w.removed, []);
+  await w.orders.sweep({ cloud: w.zomro, notify: async () => {} });
+  assert.deepEqual(w.removed, ['8001']);
+});
+
+test('авария: две зависшие сборки — обе в очереди через 40 минут, третий заказ и заморозка исключены', async () => {
+  const w = await delayedVps('switch-limit', { readyAfter: [Infinity, Infinity] });
+  w.config.autoProviders = ['zomro', 'aeza'];
+  const start = w.now();
+  await assert.rejects(w.worker().migrate({ automatic: true }), /лимит заказов за переезд \(2\/2\)/);
+  assert.equal(w.now() - start, 2 * twenty);
+  assert.deepEqual(w.paid.map(p => p.tariff), ['7920', '7864']);
+  assert.deepEqual(w.orders.queue().map(e => e.id), ['8001', '8002']);
+  assert.deepEqual(w.log.freezes, []);
+  assert.equal(w.log.notes.some(s => s.includes('следующего хостера: Aeza')), false);
+});
+
+test('переезд: лимит общий с Aeza, при отсутствии замены исходный тариф не повторяется', async () => {
+  const first = await delayedVps('aeza-first', { aezaFirst: true });
+  await assert.rejects(first.worker().migrate(), /лимит заказов/);
+  assert.deepEqual(first.paid.map(p => p.tariff), ['aeza', '7920']);
+  const last = await delayedVps('aeza-last', { single: true });
+  await assert.rejects(last.worker().migrate(), /лимит заказов/);
+  assert.deepEqual(last.paid.map(p => p.tariff), ['7920', 'aeza']);
+});
+
+test('переезд: готовность на границе 20 минут, потеря сети и отмена при подборе тарифа не вызывают второй покупки', async () => {
+  const ready = await delayedVps('just-ready', { readyAfter: [twenty] });
+  ready.config.zomro.buildTimeout = 10 * 60000; // даже с коротким лимитом теста не платим повторно раньше срока
+  assert.equal((await ready.worker().migrate()).server.id, '8001');
+  assert.equal(ready.paid.length, 1);
+  assert.deepEqual(ready.orders.queue(), []);
+  const offline = await delayedVps('switch-offline', { offline: true });
+  offline.config.zomro.buildTimeout = twenty + 60000;
+  await assert.rejects(offline.worker().migrate(), /итог заказа.*неизвестен/);
+  assert.equal(offline.paid.length, 1);
+  assert.deepEqual(offline.orders.queue(), []);
+  const cancel = await delayedVps('switch-cancel', { cancelRetry: true });
+  await assert.rejects(cancel.worker().migrate(), /переезд отменён/);
+  assert.equal(cancel.paid.length, 1);
+  assert.deepEqual(cancel.orders.queue().map(e => e.id), ['8001']);
+});
+
+test('расписание: после смены тарифа переключение использует подготовленный второй VPS без нового заказа', async () => {
+  const w = await delayedVps('switch-planned');
+  const at = w.now() + 20 * 3600000;
+  w.state.set('startedAt', w.now());
+  w.plannedState.set('job', { at, key: rotationKey(w.config, w.state), phase: 'preparing' });
+  const stage = stage => w.worker().migrate({ automatic: true, planned: { stage, at } });
+  await stage('prepare');
+  const job = w.plannedState.get('job');
+  assert.equal(job.server.id, '8002');
+  await w.wait(at - w.now());
+  w.plannedState.set('job', { ...job, phase: 'finishing' });
+  assert.equal((await stage('finish')).ok, true);
+  assert.equal(w.paid.length, 2);
 });
 
 test('переезд: старый сервер свой — удаляется через MIGRATE_KEEP_OLD_H часов', { skip: !HAS_TOOLS && 'нет age' }, async () => {

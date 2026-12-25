@@ -7,16 +7,19 @@
 // Сетевой сбой Zomro не означает нехватку ресурсов. Не переключаем из-за него тариф.
 
 const price = (t) => (typeof t.perDay === 'number' ? t.perDay : Infinity);
+const MAX_MIGRATION_ORDERS = 2;
+const ZOMRO_BUILD_LIMIT_MS = 20 * 60000;
 
 // provider — 'zomro' | 'aeza'; settings — config[provider]; итог: null (проверить не вышло) или
 // { tariff, os, changed, skipped }. У Zomro образ проверяется и на исходном тарифе.
-async function chooseTariff({ provider, cloud, settings }) {
-  const selected = String((provider === 'aeza' ? settings.product : settings.pricelist) ?? '');
+// stalled — фактически заказанный тариф зависшего VPS. Он мог отличаться от настройки.
+async function chooseTariff({ provider, cloud, settings, stalled = null }) {
+  const selected = String(stalled ?? (provider === 'aeza' ? settings.product : settings.pricelist) ?? '');
   let list;
   try {
     list = await cloud.tariffs();
   } catch (err) {
-    if (provider === 'zomro' && (err.temporary || ['auth', 'access'].includes(err.type))) throw err;
+    if (stalled || (provider === 'zomro' && (err.temporary || ['auth', 'access'].includes(err.type)))) throw err;
     return { tariff: null, os: null, changed: false, skipped: [], warning: `тарифы не проверены (${err.message}) — заказываю выбранный` };
   }
   const chosen = list.find((t) => t.pricelist === selected && (provider !== 'zomro' || t.datacenter === String(settings.datacenter ?? ''))) ?? null;
@@ -27,6 +30,7 @@ async function chooseTariff({ provider, cloud, settings }) {
   const down = base === null ? [] : same.filter((t) => price(t) < base).sort((a, b) => price(b) - price(a));
   const skipped = [];
   for (const t of [...(chosen ? [chosen] : []), ...up, ...down]) {
+    if (stalled && String(t.pricelist) === selected) continue;
     let r;
     try {
       [r] = await cloud.check({ list: [t] });
@@ -47,4 +51,4 @@ async function chooseTariff({ provider, cloud, settings }) {
   throw new Error(`в дата-центре ${where} сейчас нельзя заказать ни один тариф${skipped.length ? `: ${skipped.slice(0, 4).join('; ')}${skipped.length > 4 ? ` и ещё ${skipped.length - 4}` : ''}` : ''}`);
 }
 
-export { chooseTariff };
+export { chooseTariff, MAX_MIGRATION_ORDERS, ZOMRO_BUILD_LIMIT_MS };
