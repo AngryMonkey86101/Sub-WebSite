@@ -10,6 +10,7 @@ import { createState } from '../src/state.js';
 import { ensureKeys } from '../src/keys.js';
 import { createOrders } from '../src/orders.js';
 import { createMigration } from '../src/migrate.js';
+import { createMigrationLog } from '../src/migrationLog.js';
 import { createCloud } from '../src/cloud.js';
 import { createCancel } from '../src/cancel.js';
 import { rotationKey } from '../src/plannedRotation.js';
@@ -335,7 +336,8 @@ test('переезд: выбранный тариф распродан — за�
 
 // Настоящие выбор тарифа, заказ, опрос Zomro и очередь удаления. Часы и ответы API — тестовые.
 const twenty = 20 * 60000;
-async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false, single = false, cancelRetry = false, offline = false, lostImage = false } = {}) {
+async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false, single = false, cancelRetry = false,
+  offline = false, lostImage = false, observation = () => ({}) } = {}) {
   const w = await world(name, { fakeAge: true });
   const { config, now, wait, orders } = w;
   config.zomro.pricelist = '7920';
@@ -346,6 +348,7 @@ async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false,
   const imageReads = [];
   const removed = [];
   const instances = [];
+  const reads = [0, 0];
   const fetch = async (_, { body }) => {
     const reply = doc => Response.json({ doc });
     switch (body.get('func')) {
@@ -354,8 +357,11 @@ async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false,
         if (offline && instances.length && now() >= instances[0].at + twenty) {
           throw Object.assign(new Error('DNS'), { code: 'EAI_AGAIN' });
         }
-        return reply({ elem: instances.map((v, i) => now() - v.at >= readyAfter[i]
-          ? { ...v, instance_status: 'active', ip: NEW_IP } : v) });
+        return reply({ elem: instances.map((v, i) => ({
+          ...v, module_failed: 'off', processingmodule_failed: 'off',
+          ...(now() - v.at >= readyAfter[i] ? { instance_status: 'active', ip: NEW_IP } : {}),
+          ...observation(i, ++reads[i], cancel)
+        })) });
       case 'v2.instances.order.param': {
         const tariff = body.get('pricelist');
         imageReads.push(tariff);
@@ -381,7 +387,8 @@ async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false,
       default: throw Error('неожиданный вызов API');
     }
   };
-  const zomro = createCloud({ settings: config.zomro, now, wait, fetch });
+  const journal = createMigrationLog(config, now);
+  const zomro = createCloud({ settings: config.zomro, now, wait, fetch, trace: journal.write });
   zomro.tariffs = async () => (single ? ['7920'] : ['7920', '7864', '8100']).map((pricelist, i) => ({
     pricelist, name: `T${pricelist}`, datacenter: '17', price: `${0.31 + i * 0.05} EUR за день`, perDay: 0.31 + i * 0.05, available: true
   }));
@@ -389,7 +396,7 @@ async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false,
     servers: async () => [], balance: async () => ({ amount: 5, currency: 'EUR' }),
     order: async () => { paid.push({ tariff: 'aeza' }); throw Object.assign(Error('нет мест'), { status: 400 }); }
   };
-  const worker = () => w.createWorker({ clouds: { zomro, aeza }, cancel });
+  const worker = () => w.createWorker({ clouds: { zomro, aeza }, cancel, journal });
   return { ...w, worker, paid, instances, removed, zomro, imageReads };
 }
 
@@ -399,6 +406,8 @@ test('переезд: через 20 минут первый VPS в очеред�
   assert.equal(result.server.id, '8002');
   assert.deepEqual(w.paid.map(p => [p.tariff, p.os, p.queued]), [['7920', 'os-7920', []], ['7864', 'os-7864', ['8001']]]);
   assert.equal(w.paid[1].at - w.paid[0].at, twenty);
+  assert.match(history(w), /VPS 8001 — instance_status=building, module_failed=off, processingmodule_failed=off/);
+  assert.doesNotMatch(history(w), /перепроверяю ошибку/);
   assert.deepEqual(w.imageReads, ['7920', '7920', '7864', '7864']);
   assert.notEqual(w.instances[0].servername, w.instances[1].servername);
   assert.equal(w.config.zomro.pricelist, '7920');
@@ -408,6 +417,87 @@ test('переезд: через 20 минут первый VPS в очеред�
   assert.deepEqual(w.removed, []);
   await w.orders.sweep({ cloud: w.zomro, notify: async () => {} });
   assert.deepEqual(w.removed, ['8001']);
+});
+
+test('переезд: каждый флаг Zomro подтверждается сразу, старый VPS в очереди до смены тарифа в ту же минуту', async () => {
+  for (const flag of ['module_failed', 'processingmodule_failed']) {
+    const w = await delayedVps(`fast-${flag}`, {
+      observation: (i, n) => !i && n >= 2 ? { [flag]: { $: 'on' } } : {}
+    });
+    const result = await w.worker().migrate();
+    assert.equal(result.server.id, '8002');
+    assert.deepEqual(w.paid.map(p => [p.tariff, p.queued]), [['7920', []], ['7864', ['8001']]]);
+    assert.equal(w.paid[1].at - w.paid[0].at, 15000, 'повторное чтение без 15-секундной задержки');
+    assert.notEqual(w.instances[0].servername, w.instances[1].servername);
+    const log = history(w);
+    assert.match(log, /module_failed=off, processingmodule_failed=off[\s\S]*перепроверяю ошибку[\s\S]*подтверждена ошибка сборки[\s\S]*в очереди на удаление[\s\S]*меняю тариф 7920 на 7864/);
+    assert.ok(log.includes(`подтверждена ошибка сборки (${flag}=on)`));
+    assert.ok(w.log.notes.some(line => line.includes(`${flag}=on`)));
+    assert.deepEqual(w.removed, []);
+  }
+});
+
+test('авария: две мгновенные ошибки сборки останавливают переезд без оплаты Aeza и без заморозки', async () => {
+  const w = await delayedVps('fast-limit', {
+    readyAfter: [Infinity, Infinity],
+    observation: i => i === 0 ? { module_failed: 'on' } : { processingmodule_failed: 'on', instance_status: 'error' }
+  });
+  w.config.autoProviders = ['zomro', 'aeza'];
+  const start = w.now();
+  await assert.rejects(w.worker().migrate({ automatic: true }), /лимит заказов за переезд \(2\/2\)/);
+  assert.equal(w.now(), start);
+  assert.deepEqual(w.paid.map(p => p.tariff), ['7920', '7864']);
+  assert.deepEqual(w.orders.queue().map(e => e.id), ['8001', '8002']);
+  assert.deepEqual(w.log.freezes, []);
+});
+
+test('переезд: разовые и разные флаги, неизвестные значения и флаги активного VPS не вызывают второй заказ', async () => {
+  const w = await delayedVps('fast-transient', {
+    readyAfter: [45000],
+    observation: (_, n) => [
+      { module_failed: 'on' }, { processingmodule_failed: 'on' },
+      { module_failed: 'off', processingmodule_failed: 'off' },
+      { module_failed: 'unknown-secret', processingmodule_failed: { value: 'on' } },
+      { module_failed: 'on', processingmodule_failed: 'on' }
+    ][n - 1]
+  });
+  assert.equal((await w.worker().migrate()).server.id, '8001');
+  assert.equal(w.paid.length, 1);
+  assert.deepEqual(w.orders.queue(), []);
+  assert.match(history(w), /module_failed=\?, processingmodule_failed=\?[\s\S]*instance_status=active, module_failed=on/);
+  assert.doesNotMatch(history(w), /unknown-secret|подтверждена ошибка сборки/);
+});
+
+test('переезд: потеря связи при перепроверке сбрасывает признак ошибки, готовый VPS сохраняется', async () => {
+  const w = await delayedVps('fast-offline', {
+    observation: (_, n) => {
+      if (n >= 2 && n <= 4) throw Object.assign(new Error('DNS'), { code: 'EAI_AGAIN' });
+      return n === 6 ? { instance_status: 'active', ip: NEW_IP } : { module_failed: 'on' };
+    }
+  });
+  assert.equal((await w.worker().migrate()).server.id, '8001');
+  assert.equal(w.paid.length, 1);
+  assert.deepEqual(w.orders.queue(), []);
+  assert.equal(history(w).match(/перепроверяю ошибку/g)?.length, 2);
+  assert.match(history(w), /EAI_AGAIN/);
+});
+
+test('переезд: смена ID или отмена при перепроверке ошибки не приводит ко второй покупке', async () => {
+  const changed = await delayedVps('fast-changed', {
+    observation: (_, n) => ({ module_failed: 'on', id: n === 1 ? '8001' : '8002' })
+  });
+  await assert.rejects(changed.worker().migrate(), /итог заказа.*неизвестен/);
+  assert.equal(changed.paid.length, 1);
+  assert.deepEqual(changed.orders.queue(), []);
+  const cancelled = await delayedVps('fast-cancelled', {
+    observation: (_, n, cancel) => {
+      if (n === 2) cancel.request('abort');
+      return { processingmodule_failed: 'on' };
+    }
+  });
+  await assert.rejects(cancelled.worker().migrate(), /переезд отменён/);
+  assert.equal(cancelled.paid.length, 1);
+  assert.deepEqual(cancelled.orders.queue().map(e => e.id), ['8001']);
 });
 
 test('переезд: при смене тарифа каталог перестал отдавать образ — второй оплаты у Zomro нет', async () => {

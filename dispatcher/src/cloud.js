@@ -24,13 +24,31 @@ const PREFIX = 'family-vpn-';
 const notReady = (err) => /не активн|not active|inactive/i.test(String(err?.message ?? ''));
 const NAME = /^family-vpn-[a-z0-9-]{1,40}$/;
 
-// Только свежий ответ о продолжающейся сборке разрешает сменить тариф.
-// Отсутствие VPS в списке, отказ API и тайм-аут SSH сюда не попадают.
-class ZomroBuildTimeout extends ZomroError {
-  constructor(server, limitMs) {
-    super(`VPS ${server.name} (id ${server.id}) не собрался за ${limitMs / 60000} мин, состояние: ${server.status}`);
+// Сменить тариф можно только после проверки конкретного VPS. Ошибки
+// чтения, отсутствие VPS в списке и тайм-аут SSH сюда не попадают.
+class ZomroBuildError extends ZomroError {
+  constructor(server, reason) {
+    super(`VPS ${server.name} (id ${server.id}) ${reason}, состояние: ${server.status}`);
     this.server = server;
   }
+}
+
+class ZomroBuildTimeout extends ZomroBuildError {
+  constructor(server, limitMs) {
+    super(server, `не собрался за ${limitMs / 60000} мин`);
+  }
+}
+
+// BILLmanager передаёт флаги строками. Неизвестные значения не должны
+// попасть в журнал или дать разрешение на ещё одну оплату.
+const moduleFlag = value => typeof value === 'string' && /^(on|off)$/i.test(value.trim()) ? value.trim().toLowerCase() : '?';
+
+function failedModules(server) {
+  if (!isZomroBuilding(server.status) && !/^(error|failed|build_failed)$/i.test(server.status)) return [];
+  const flags = [];
+  if (server.moduleFailed === 'on') flags.push('module_failed');
+  if (server.processingModuleFailed === 'on') flags.push('processingmodule_failed');
+  return flags;
 }
 
 // Пароль root нового сервера: 24 символа — строчные, заглавные, цифры и спецсимволы (не меньше
@@ -88,6 +106,8 @@ function shape(x) {
     title: x.name ?? '',
     ip: isIPv4(x.ip) && x.ip !== '0.0.0.0' ? x.ip : null,
     status: x.instance_status ?? null,
+    moduleFailed: moduleFlag(x.module_failed),
+    processingModuleFailed: moduleFlag(x.processingmodule_failed),
     pricelist: String(x.pricelist_id ?? x.pricelist ?? ''),
     datacenter: String(x.datacenter ?? ''),
     cost: x.cost ?? null,
@@ -163,7 +183,8 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
 
   // Ждать, пока заказанный сервер станет активным и получит IPv4. Zomro собирает долго — предел
   // по умолчанию из настроек (ZOMRO_BUILD_MIN). progress — раз в reportMs: сколько ждём и состояние.
-  async function waitFor(name, { timeoutMs = settings.buildTimeout ?? 90 * 60000, everyMs = 15000, reportMs = 5 * 60000, progress, shouldStop, expected, onFound, buildLimitMs } = {}) {
+  async function waitFor(name, { timeoutMs = settings.buildTimeout ?? 90 * 60000, everyMs = 15000, reportMs = 5 * 60000,
+    progress, shouldStop, expected, onFound, buildLimitMs, checkBuildErrors = false } = {}) {
     const started = now();
     const deadline = started + timeoutMs;
     const buildDeadline = buildLimitMs ? started + buildLimitMs : Infinity;
@@ -172,6 +193,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
     let finalCheck = buildDeadline === deadline;
     let reported = started;
     let seen = null;
+    let confirming = null;
     let present = false;
     let failure = null;
     let retryAt = started;
@@ -208,6 +230,10 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
           throw Object.assign(new ZomroError(`Нельзя однозначно сопоставить ${name} с заказом в Zomro`), { unconfirmed: true });
         }
         if (!seen) onFound?.(found);
+        if (checkBuildErrors && (!seen || confirming || seen.status !== found.status || seen.moduleFailed !== found.moduleFailed ||
+            seen.processingModuleFailed !== found.processingModuleFailed || now() - reported >= reportMs)) {
+          trace(`Zomro VPS ${found.id} — instance_status=${found.status ?? '?'}, module_failed=${found.moduleFailed}, processingmodule_failed=${found.processingModuleFailed}`);
+        }
         seen = found;
         if (found.ip && found.status === 'active') {
           const cost = dailyPrice(found.cost);
@@ -215,11 +241,27 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
           trace(`Zomro instances — VPS ${found.id}, цена: ${cost ? cost + ' EUR / День' : 'суточная цена не распознана'}${differs ? ' (отличается от формы)' : ''}`);
           return found;
         }
+        if (checkBuildErrors) {
+          const flags = failedModules(found);
+          const confirmed = flags.filter(flag => confirming?.includes(flag));
+          if (confirmed.length) {
+            shouldStop?.();
+            throw new ZomroBuildError(found, `— подтверждена ошибка сборки (${confirmed.map(f => f + '=on').join(', ')})`);
+          }
+          // Перечитываем только instances, без паузы и без повторной отправки заказа.
+          // Противоречивый ответ возвращает нас к обычному интервалу опроса.
+          if (!confirming && flags.length && !last && (pollStarted < buildDeadline || !isZomroBuilding(found.status))) {
+            confirming = flags;
+            trace(`Zomro VPS ${found.id} — сразу перепроверяю ошибку сборки`);
+            continue;
+          }
+        }
         if (pollStarted >= buildDeadline && isZomroBuilding(found.status)) {
           shouldStop?.();
           throw new ZomroBuildTimeout(found, buildDeadline - started);
         }
       }
+      confirming = null;
       if (progress && now() - reported >= reportMs) {
         reported = now();
         progress({ minutes: Math.round((now() - started) / 60000), status: failure?.message ?? (found ? found.status ?? '?' : 'ещё нет в списке') });
@@ -392,4 +434,4 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
   return { provider: 'zomro', servers, server, balance, order, waitFor, remove, removeWhenReady, tariffs, osImages, orderForm, orderFormRaw, pickOs, check, listsOf, fieldsOf: fieldsList };
 }
 
-export { createCloud, newPassword, strongPassword, serverName, shape, notReady, parsePrice, PREFIX, ZomroBuildTimeout };
+export { createCloud, newPassword, strongPassword, serverName, shape, notReady, parsePrice, PREFIX, ZomroBuildError, ZomroBuildTimeout };

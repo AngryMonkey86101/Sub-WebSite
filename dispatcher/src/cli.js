@@ -380,7 +380,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
         } catch (err) {
           out(`⚠️ Образ ОС не подтверждён: ${err.message}`);
         }
-        out(`При переезде смена тарифа после ${ZOMRO_BUILD_LIMIT_MS / 60000} мин сборки. Всего до ${MAX_MIGRATION_ORDERS} заказов на переезд.`);
+        out(`При переезде смена тарифа сразу после подтверждения ошибки или через ${ZOMRO_BUILD_LIMIT_MS / 60000} мин сборки. Всего до ${MAX_MIGRATION_ORDERS} заказов на переезд.`);
       } else out(`Образ ОС: ${settings.os || 'Ubuntu 24.04 — подберётся при заказе'}`);
       const timeout = name === 'zomro' ? Math.max(ZOMRO_BUILD_LIMIT_MS, settings.buildTimeout) : settings.buildTimeout;
       out(`Общий срок ожидания ответа о готовности VPS при переезде — до ${Math.round(timeout / 60000)} мин, SSH — до ${Math.round(settings.sshTimeout / 60000)} мин`);
