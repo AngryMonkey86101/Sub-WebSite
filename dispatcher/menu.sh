@@ -161,6 +161,10 @@ screen_current() {
   local name title
   while IFS=$'\t' read -r name title; do
     cli tariff --provider "$name"
+    if [ "$name" = zomro ]; then
+      printf '\n'
+      cli tariff-stats
+    fi
     printf '\n'
   done < <(providers)
   pause
@@ -310,6 +314,7 @@ screen_migrate() {
   cli migrate-status
   printf '\n%sЧто будет:%s\n' "$B" "$R"
   printf '  1. До двух заказов на весь переезд. Другой тариф Zomro пробуем при подтверждённой ошибке или через 20 минут сборки.\n'
+  printf '     Сначала проверим последний успешный тариф. После неудачной сборки пропускаем тариф 24 ч (статистика в пункте 5).\n'
   printf '  2. Подготовка нового сервера из последнего бэкапа: AmneziaWG с прежними ключами.\n'
   printf '  3. Заморозка старого (бот, оплаты и сайт — на паузе, VPN работает) и финальный бэкап.\n'
   printf '  4. Перенос портала, бота и имён DuckDNS на новый сервер. Ключи у семьи не меняются.\n'
@@ -661,7 +666,7 @@ main_menu() {
     printf '  %s2%s — Время до переезда\n' "$B" "$R"
     printf '  %s3%s — Пинг до сервера за рубежом\n' "$B" "$R"
     printf '  %s4%s — Актуальные цены на тарифы\n' "$B" "$R"
-    printf '  %s5%s — Выбранный тариф\n' "$B" "$R"
+    printf '  %s5%s — Выбранный тариф и статистика сборок\n' "$B" "$R"
     printf '  %s6%s — Изменить тариф\n' "$B" "$R"
     printf '  %s7%s — Переезд сейчас\n' "$B" "$R"
     printf '  %s8%s — Изменить время переезда\n' "$B" "$R"

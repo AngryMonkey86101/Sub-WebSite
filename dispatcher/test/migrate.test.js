@@ -11,6 +11,7 @@ import { ensureKeys } from '../src/keys.js';
 import { createOrders } from '../src/orders.js';
 import { createMigration } from '../src/migrate.js';
 import { createMigrationLog } from '../src/migrationLog.js';
+import { createTariffStats } from '../src/tariffStats.js';
 import { createCloud } from '../src/cloud.js';
 import { createCancel } from '../src/cancel.js';
 import { rotationKey } from '../src/plannedRotation.js';
@@ -336,6 +337,7 @@ test('переезд: выбранный тариф распродан — за�
 
 // Настоящие выбор тарифа, заказ, опрос Zomro и очередь удаления. Часы и ответы API — тестовые.
 const twenty = 20 * 60000;
+const statsOf = w => createTariffStats(w.dataDir, w.now).snapshot(w.config.zomro);
 async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false, single = false, cancelRetry = false,
   offline = false, lostImage = false, observation = () => ({}) } = {}) {
   const w = await world(name, { fakeAge: true });
@@ -348,7 +350,7 @@ async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false,
   const imageReads = [];
   const removed = [];
   const instances = [];
-  const reads = [0, 0];
+  const reads = [];
   const fetch = async (_, { body }) => {
     const reply = doc => Response.json({ doc });
     switch (body.get('func')) {
@@ -360,7 +362,7 @@ async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false,
         return reply({ elem: instances.map((v, i) => ({
           ...v, module_failed: 'off', processingmodule_failed: 'off',
           ...(now() - v.at >= readyAfter[i] ? { instance_status: 'active', ip: NEW_IP } : {}),
-          ...observation(i, ++reads[i], cancel)
+          ...observation(i, reads[i] = (reads[i] ?? 0) + 1, cancel)
         })) });
       case 'v2.instances.order.param': {
         const tariff = body.get('pricelist');
@@ -434,6 +436,8 @@ test('переезд: каждый флаг Zomro подтверждается �
     assert.ok(log.includes(`подтверждена ошибка сборки (${flag}=on)`));
     assert.ok(w.log.notes.some(line => line.includes(`${flag}=on`)));
     assert.deepEqual(w.removed, []);
+    assert.equal(statsOf(w).blocked.get('7920'), w.paid[1].at + 24 * 3600000);
+    assert.equal(statsOf(w).preferred, '7864');
   }
 });
 
@@ -449,6 +453,64 @@ test('авария: две мгновенные ошибки сборки ост
   assert.deepEqual(w.paid.map(p => p.tariff), ['7920', '7864']);
   assert.deepEqual(w.orders.queue().map(e => e.id), ['8001', '8002']);
   assert.deepEqual(w.log.freezes, []);
+  assert.deepEqual([...statsOf(w).blocked.keys()], ['7920', '7864']);
+  assert.equal(statsOf(w).preferred, null);
+});
+
+test('после тайм-аута и успешного переезда следующий заказ идёт по запомненному тарифу даже после снятия блокировки', async () => {
+  const w = await delayedVps('remember-success', { readyAfter: [Infinity, 210000, 90000] });
+  await w.worker().migrate();
+  const stats = statsOf(w);
+  assert.equal(stats.blocked.get('7920'), w.paid[0].at + twenty + 24 * 3600000);
+  assert.equal(stats.preferred, '7864');
+  assert.deepEqual(stats.rows.map(r => [r.pricelist, r.successes, r.failures, r.totalMs]), [
+    ['7920', 0, 1, 0], ['7864', 1, 0, 210000]
+  ]);
+  await w.wait(4 * 24 * 3600000);
+  assert.equal(statsOf(w).blocked.size, 0);
+  await w.worker().migrate({ automatic: true });
+  assert.deepEqual(w.paid.map(p => p.tariff), ['7920', '7864', '7864']);
+  assert.equal(w.state.get('migration').orderNumber, 1);
+  assert.equal(statsOf(w).rows.find(t => t.pricelist === '7864').totalMs, 300000);
+  assert.ok(w.log.notes.some(line => line.includes('последнего успешного переезда 7864')));
+  assert.equal(w.config.zomro.pricelist, '7920');
+});
+
+test('блокировка не тратит попытку, новый переезд после двух ошибок не платит за них повторно', async () => {
+  const w = await delayedVps('skip-blocked', { readyAfter: [Infinity, Infinity, Infinity, 0] });
+  await assert.rejects(w.worker().migrate(), /лимит заказов/);
+  await assert.rejects(w.worker().migrate(), /лимит заказов/);
+  assert.deepEqual(w.paid.map(p => p.tariff), ['7920', '7864', '8100', 'aeza']);
+  assert.equal(statsOf(w).blocked.size, 3);
+  assert.deepEqual(w.orders.queue().map(e => e.id), ['8001', '8002', '8003']);
+  await w.wait(w.paid[1].at + 24 * 3600000 - w.now());
+  assert.deepEqual([...statsOf(w).blocked.keys()], ['7864', '8100']);
+  await w.worker().migrate();
+  assert.equal(w.paid.at(-1).tariff, '7920');
+  assert.equal(statsOf(w).preferred, '7920');
+});
+
+test('сборка успешна, но перенос сорвался — тариф не блокируется и не получает приоритет', async () => {
+  const w = await world('no-preference', { soldout: ['7864'], fakeAge: true, failAt: 'finish6' });
+  await assert.rejects(w.migration.migrate(), /restore/);
+  const stats = statsOf(w);
+  assert.equal(stats.preferred, null);
+  assert.equal(stats.blocked.size, 0);
+  assert.deepEqual(stats.rows.map(t => [t.pricelist, t.successes, t.failures]), [['8100', 1, 0]]);
+});
+
+test('ошибка статистики до заказа защищает от оплаты, после заказа сохраняет готовый VPS', async () => {
+  const before = await delayedVps('stats-broken');
+  writeFileSync(join(before.dataDir, 'zomro-tariffs.json'), '{');
+  await assert.rejects(before.worker().migrate({ providers: ['zomro'] }), /zomro-tariffs.json/);
+  assert.deepEqual(before.paid, []);
+
+  const after = await delayedVps('stats-read-only', { readyAfter: [0] });
+  mkdirSync(join(after.dataDir, `zomro-tariffs.json.${process.pid}.tmp`));
+  assert.equal((await after.worker().migrate()).server.id, '8001');
+  assert.equal(after.paid.length, 1);
+  assert.deepEqual(after.removed, []);
+  assert.match(history(after), /Не удалось сохранить статистику тарифов Zomro/);
 });
 
 test('переезд: разовые и разные флаги, неизвестные значения и флаги активного VPS не вызывают второй заказ', async () => {
@@ -498,6 +560,8 @@ test('переезд: смена ID или отмена при перепров�
   await assert.rejects(cancelled.worker().migrate(), /переезд отменён/);
   assert.equal(cancelled.paid.length, 1);
   assert.deepEqual(cancelled.orders.queue().map(e => e.id), ['8001']);
+  assert.deepEqual(statsOf(changed).rows, []);
+  assert.deepEqual(statsOf(cancelled).rows, []);
 });
 
 test('переезд: при смене тарифа каталог перестал отдавать образ — второй оплаты у Zomro нет', async () => {
@@ -541,6 +605,7 @@ test('переезд: готовность на границе 20 минут, п
   await assert.rejects(offline.worker().migrate(), /итог заказа.*неизвестен/);
   assert.equal(offline.paid.length, 1);
   assert.deepEqual(offline.orders.queue(), []);
+  assert.deepEqual(statsOf(offline).rows, []);
   const cancel = await delayedVps('switch-cancel', { cancelRetry: true });
   await assert.rejects(cancel.worker().migrate(), /переезд отменён/);
   assert.equal(cancel.paid.length, 1);
@@ -556,10 +621,14 @@ test('расписание: после смены тарифа переключ�
   await stage('prepare');
   const job = w.plannedState.get('job');
   assert.equal(job.server.id, '8002');
+  assert.equal(statsOf(w).preferred, null);
+  assert.equal(statsOf(w).rows.length, 2);
   await w.wait(at - w.now());
   w.plannedState.set('job', { ...job, phase: 'finishing' });
   assert.equal((await stage('finish')).ok, true);
   assert.equal(w.paid.length, 2);
+  assert.equal(statsOf(w).preferred, '7864');
+  assert.deepEqual(statsOf(w).rows.map(t => [t.successes, t.failures]), [[0, 1], [1, 0]]);
 });
 
 test('переезд: старый сервер свой — удаляется через MIGRATE_KEEP_OLD_H часов', { skip: !HAS_TOOLS && 'нет age' }, async () => {

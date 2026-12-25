@@ -2,6 +2,7 @@ import { loadConfig, ConfigError } from './config.js';
 import { createDispatcher, keysHelp } from './app.js';
 import { zomroTest } from './zomroTest.js';
 import { MAX_MIGRATION_ORDERS, ZOMRO_BUILD_LIMIT_MS } from './tariffPick.js';
+import { showTariffStats } from './tariffStats.js';
 import { msk, span, ago, lastMove } from './schedule.js';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { abandonMigration } from './hang.js';
@@ -38,6 +39,7 @@ const HELP = `Команды:
               и сервер, созданный не диспетчером (например, прежний рабочий после переезда)
   tariffs [--tsv]  тарифы Zomro для посуточного заказа во всех дата-центрах, с ценой за день
   tariff      выбранный тариф: дата-центр, название, цена
+  tariff-stats  статистика сборок Zomro, приоритет и временно исключённые тарифы
   tariff-check ТАРИФ ДАТАЦЕНТР  можно ли заказать тариф и какой образ ОС взять (только чтение)
   order-form ТАРИФ ДАТАЦЕНТР  форма заказа Zomro как есть, сокращённо (только чтение): где искать
               образы ОС; пароли, почта и телефоны скрыты
@@ -145,6 +147,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
   // Журналы доступны и при ошибке настроек или отсутствии ключей.
   if (command === 'migrate-logs') return showMigrationLogs(env.DATA_DIR?.trim() || '/data', argv[1], out);
   const config = loadConfig(env);
+  if (command === 'tariff-stats') return showTariffStats(config, out, deps.now);
   const d = await createDispatcher({ config, ...deps });
   // хостер для команды: --provider ИМЯ, иначе первый по CLOUD_ORDER
   const providersOf = () => {
@@ -381,6 +384,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
           out(`⚠️ Образ ОС не подтверждён: ${err.message}`);
         }
         out(`При переезде смена тарифа сразу после подтверждения ошибки или через ${ZOMRO_BUILD_LIMIT_MS / 60000} мин сборки. Всего до ${MAX_MIGRATION_ORDERS} заказов на переезд.`);
+        out('После ошибки сборки тариф пропускается 24 ч. Приоритет следующего переезда и статистика — tariff-stats.');
       } else out(`Образ ОС: ${settings.os || 'Ubuntu 24.04 — подберётся при заказе'}`);
       const timeout = name === 'zomro' ? Math.max(ZOMRO_BUILD_LIMIT_MS, settings.buildTimeout) : settings.buildTimeout;
       out(`Общий срок ожидания ответа о готовности VPS при переезде — до ${Math.round(timeout / 60000)} мин, SSH — до ${Math.round(settings.sshTimeout / 60000)} мин`);
