@@ -183,7 +183,7 @@ test('проба Zomro: пропуск переезда требует точн�
 
 test('проба Zomro: после передачи в очередь нужно новое BUY, предыдущий журнал сохраняется', t => {
   const { dir, orders, check, run } = trial(t);
-  const log = join(dir, 'zomro-test-67d4e7b.log');
+  const log = join(dir, 'zomro-test-1bc6f0c.log');
   const first = run({ BUILD_STUCK: '1' });
   assert.notEqual(first.code, 0);
   assert.deepEqual(first.calls, ['mock order 7920 321']);
@@ -260,7 +260,7 @@ test('проба Zomro: один заказ, вход по SSH и удалени
   const r = run();
   assert.equal(r.code, 0, r.output);
   assert.deepEqual(r.calls, ['mock order 7920 321', 'mock TCP 192.0.2.2', 'mock spawn sshpass', 'mock delete 8000001']);
-  const log = readFileSync(join(dir, 'zomro-test-67d4e7b.log'), 'utf8');
+  const log = readFileSync(join(dir, 'zomro-test-1bc6f0c.log'), 'utf8');
   assert.match(log, /family-vpn-test-.*[\s\S]+8000001[\s\S]+ИТОГ=0\s*$/);
   assert.doesNotMatch(log, /mockSecret|authinfo|SSHPASS/);
   const repeat = run();
