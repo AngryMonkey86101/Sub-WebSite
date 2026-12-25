@@ -39,6 +39,11 @@ async function mockZomro() {
     switch (body.get('func')) {
       case 'subaccount': return reply({ elem: { balance: '5.9000 EUR' } });
       case 'instances': return reply({ elem: servers });
+      case 'v2.instances.order.param': {
+        if (body.has('sok')) throw Error('Оплата v2 запрещена');
+        const key = forms === 2 && process.env.LAST_IMAGE || 'fresh-ubuntu';
+        return reply({ slist: { name: 'instances_os', val: { key, depend: 'pub', value: 'Ubuntu 24.04' } } });
+      }
       case 'instances.order.param':
         if (!body.has('sok') && !body.has('sv_field')) forms++;
         if (!body.has('sok')) return reply({ slist: [
@@ -83,8 +88,25 @@ function trial(t) {
   assert.deepEqual(r.calls, []);
   const offer = r.output.match(/^OFFER=(.+)$/m)?.[1];
   assert.ok(offer, r.output);
-  return { dir, run: (env) => invoke('run', offer, env) };
+  return { dir, run: (env) => invoke('run', offer, env), inspect: () => invoke('inspect', '') };
 }
+
+test('проба Zomro: --check показывает актуальный UUID при незавершённом тесте без покупки', (t) => {
+  const { dir, inspect } = trial(t);
+  createOrders(dir).track('family-vpn-test-old', { provider: 'zomro', until: Date.now() + 60000 });
+  const r = inspect();
+  assert.equal(r.code, 0, r.output);
+  assert.match(r.output, /instances_os=fresh-ubuntu \(v2\)/);
+  assert.doesNotMatch(r.output, /OFFER=/);
+  assert.deepEqual(r.calls, []);
+});
+
+test('проба Zomro: образ обновился перед самой оплатой — новое подтверждение обязательно', (t) => {
+  const r = trial(t).run({ LAST_IMAGE: 'next-ubuntu' });
+  assert.notEqual(r.code, 0);
+  assert.match(r.output, /последней форме/);
+  assert.deepEqual(r.calls, []);
+});
 
 test('проба Zomro: при активном переезде оплата заблокирована', (t) => {
   const { dir, run } = trial(t);

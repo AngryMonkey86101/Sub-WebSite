@@ -38,11 +38,9 @@ async function chooseTariff({ provider, cloud, settings, stalled = null }) {
       if (provider === 'zomro' && (err.temporary || ['auth', 'access'].includes(err.type))) throw err;
       r = { ...t, can: false, reason: err.message };
     }
-    // у Zomro в форме бывает без списка образов: тогда — образ из настроек (тот же дата-центр)
-    const imageUnknown = !r.can && r.noImage && settings.os;
-    if (r.can || imageUnknown) {
+    if (r.can) {
       const changed = t !== chosen;
-      const os = provider === 'zomro' || changed ? (r.can ? r.os?.id ?? null : settings.os) : null;
+      const os = provider === 'zomro' || changed ? r.os?.id ?? null : null;
       return { tariff: t, os, changed, skipped };
     }
     skipped.push(`${t.name || t.pricelist} (${t.price || '?'}) — ${r.reason ?? 'нельзя заказать'}`);

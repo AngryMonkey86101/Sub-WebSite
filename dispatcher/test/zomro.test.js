@@ -129,7 +129,8 @@ test('Zomro: ошибки — понятным текстом и без паро
 
 test('Zomro: повторяем только чтение, учитываем Retry-After и не пишем секреты', async () => {
   for (const [func, params] of [['instances', {}], ['subaccount', {}], ['instances.order', { period: '-50' }],
-    ['instances.order.param', { pricelist: '7920', period: '-50', datacenter: '17', sv_field: 'instances_os' }]]) {
+    ['instances.order.param', { pricelist: '7920', period: '-50', datacenter: '17', sv_field: 'instances_os' }],
+    ['v2.instances.order.param', { pricelist: '7920', order_period: '-50', datacenter: '17' }]]) {
     let attempts = 0;
     const delays = [], lines = [];
     const api = createZomro({
@@ -161,7 +162,7 @@ test('Zomro: тайм-аут fetch с числовым кодом DOMException �
 });
 
 test('Zomro: 503 на заказ, удаление и неизвестные операции не вызывает повторов', async () => {
-  for (const [func, params] of [['instances.order.param', { sok: 'ok' }], ['instances.delete', { elid: '456' }],
+  for (const [func, params] of [['instances.order.param', { sok: 'ok' }], ['v2.instances.order.param', { sok: 'ok' }], ['instances.delete', { elid: '456' }],
     ['instances.order', { sok: 'ok' }], ['instances.order.param', { skipbasket: 'on' }], ['auth', {}]]) {
     let attempts = 0;
     const api = createZomro({

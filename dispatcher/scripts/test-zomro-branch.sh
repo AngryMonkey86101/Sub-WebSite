@@ -123,7 +123,8 @@ async function trial() {
     const pending = orders.list().find(e => e.provider === 'zomro' && ['pending', 'test', 'migration'].includes(e.purpose));
     if (pending) throw Error(`Остался незавершённый заказ ${pending.name}. Проверьте servers.`);
   }
-  checkIdle();
+  // --check только читает каталог, в том числе во время незавершённого старого теста.
+  if (mode !== 'inspect') checkIdle();
   const { amount, currency } = await cloud.balance();
   out(`Баланс Zomro ${amount} ${currency}`);
   const before = await cloud.servers();
@@ -132,15 +133,17 @@ async function trial() {
   for (const v of before) {
     if (queued.has(v.id)) out(`VPS ${v.id} (${v.status}) уже в очереди на удаление. Тест его пропустит.`);
     else if (v.ours && /build|creat|pending|activat|install|processing/i.test(v.status)) {
-      throw Error(`VPS ${v.id} ещё собирается и не стоит в очереди на удаление.`);
+      if (mode === 'inspect') out(`VPS ${v.id} ещё собирается. Только проверка формы.`);
+      else throw Error(`VPS ${v.id} ещё собирается и не стоит в очереди на удаление.`);
     }
   }
   const form = await cloud.orderForm({ pricelist, datacenter, validate: true });
-  const os = await cloud.pickOs({ pricelist, datacenter, known: before, form });
+  const os = await cloud.pickOs({ pricelist, datacenter, form });
   const { ip, price, autoprolong } = form.terms;
   if (!price || Number(price) <= 0) throw Error('Суточная цена не распознана. Оплата остановлена.');
   out(`Тариф ${pricelist}, ДЦ ${datacenter}, ${price} EUR за день, autoprolong=${autoprolong}`);
-  out(`IPv4 ${ip.field}=${ip.key}, ОС ${os.name}, ожидание сборки до ${buildTimeout / 60000} мин, SSH до ${sshTimeout / 60000} мин`);
+  out(`IPv4 ${ip.field}=${ip.key}, ОС ${os.name}, instances_os=${os.id} (${form.source}), ожидание сборки до ${buildTimeout / 60000} мин, SSH до ${sshTimeout / 60000} мин`);
+  if (mode === 'inspect') return;
   if (currency !== 'EUR' || amount < Math.max(0.5, Number(price))) throw Error('Проверьте валюту и баланс Zomro.');
   const fingerprint = terms => createHash('sha256').update(JSON.stringify([settings.user, pricelist, datacenter, os.id, terms])).digest('hex');
   const offer = fingerprint(form.terms);
@@ -153,11 +156,11 @@ async function trial() {
     ...cloud,
     order: (_, reserve) => cloud.order({ name, os: os.id }, (wanted, terms) => {
       checkIdle();
-      if (!latestTerms || fingerprint(latestTerms) !== approved) throw Error('Условия в последней форме изменились. Покупки не было.');
+      if (terms.os !== os.id || !latestTerms || fingerprint(latestTerms) !== approved) throw Error('Условия в последней форме изменились. Покупки не было.');
       // Единственный допуск к оплате даже при двух одновременных запусках.
       writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
       logFile = path;
-      out(`Пробный заказ ${wanted}, тариф ${pricelist}, ДЦ ${datacenter}, ${price} EUR за день, IPv4 ${ip.field}=${ip.key}`);
+      out(`Пробный заказ ${wanted}, тариф ${pricelist}, ДЦ ${datacenter}, ${price} EUR за день, IPv4 ${ip.field}=${ip.key}, instances_os=${terms.os}`);
       reserve(wanted, terms);
     }),
     waitFor: (wanted, options) => cloud.waitFor(wanted, { ...options, onFound(v) {
@@ -198,10 +201,14 @@ trial() {
 }
 live node src/cli.js migrate-status
 live node src/cli.js schedule
+if [[ $mode == check ]]; then
+  trial dispatcher node trial.mjs inspect
+  echo 'Проверка завершена без покупки.'
+  exit 0
+fi
 trial dispatcher node trial.mjs check | tee "$work/check" | sed '/^OFFER=/d'
 offer=$(sed -n 's/^OFFER=//p' "$work/check")
 [[ $offer =~ ^[a-f0-9]{64}$ ]] || die 'Не удалось проверить условия заказа.'
-if [[ $mode == check ]]; then echo 'Проверка завершена без покупки.'; exit 0; fi
 echo 'Будет оплачен один VPS. После проверки SSH скрипт запросит его удаление.'
 read -r -p 'Для покупки введите BUY, для выхода нажмите Enter: ' answer || exit 1
 [[ $answer == BUY ]] || { echo 'Покупка отменена.'; exit 0; }

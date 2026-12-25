@@ -62,12 +62,13 @@ test('тариф: в дата-центре ничего нельзя — оши�
   await assert.rejects(chooseTariff({ provider: 'zomro', cloud, settings }), /в дата-центре Netherlands-3 сейчас нельзя заказать ни один тариф: T7864[\s\S]* и ещё 1/);
 });
 
-test('тариф: образ ОС в форме неизвестен — годится с образом из настроек; проверка не удалась — заказ как раньше', async () => {
+test('тариф: UUID в настройках не даёт разрешения на оплату без образа в каталоге', async () => {
   let r = await chooseTariff({ provider: 'zomro', cloud: cloudWith([], { noImage: ['7864'] }), settings });
-  assert.equal(r.changed, false);
-  r = await chooseTariff({ provider: 'zomro', cloud: cloudWith(['7864'], { noImage: ['8100'] }), settings });
+  assert.equal(r.changed, true);
   assert.equal(r.tariff.pricelist, '8100');
-  assert.equal(r.os, 'os-uuid');
+  r = await chooseTariff({ provider: 'zomro', cloud: cloudWith(['7864'], { noImage: ['8100'] }), settings });
+  assert.equal(r.tariff.pricelist, '7999');
+  assert.equal(r.os, 'os-7999');
 
   r = await chooseTariff({ provider: 'zomro', cloud: cloudWith([], { fail: true }), settings });
   assert.equal(r.changed, false);

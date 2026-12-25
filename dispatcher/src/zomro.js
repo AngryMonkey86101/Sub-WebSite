@@ -5,7 +5,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const DEFAULT_URL = 'https://api.zomro.com/';
 const READ_FIELDS = new Map([
   ['instances', []], ['subaccount', []], ['instances.order', ['period', 'datacenter']],
-  ['instances.order.param', ['period', 'datacenter', 'pricelist', 'sv_field']]
+  ['instances.order.param', ['period', 'datacenter', 'pricelist', 'sv_field']],
+  ['v2.instances.order.param', ['order_period', 'datacenter', 'pricelist']]
 ]);
 const DELAYS = [1000, 3000];
 const NETWORK = new Set(['EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED',

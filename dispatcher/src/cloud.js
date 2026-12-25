@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto';
 import { isIPv4 } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createZomro, ZomroError } from './zomro.js';
-import { orderTerms, orderReply, dailyPrice } from './zomroForm.js';
+import { orderTerms, orderReply, dailyPrice, publicImages } from './zomroForm.js';
 
 // Серверы VPN у Zomro: заказ, ожидание, список, удаление, баланс (docs/PLAN.md, раздел 15, этап 4).
 //
@@ -91,7 +91,7 @@ function shape(x) {
     pricelist: String(x.pricelist_id ?? x.pricelist ?? ''),
     datacenter: String(x.datacenter ?? ''),
     cost: x.cost ?? null,
-    // образ ОС, с которого сервер собран: тот же номер годится для заказа в этом дата-центре
+    // Исторический образ сервера годится только для диагностики.
     os: typeof x.instances_os === 'string' && x.instances_os ? x.instances_os : null,
     osName: [x.os_distro, x.os_version].filter((v) => typeof v === 'string' && v).join(' '),
     ours: NAME.test(x.servername ?? ''),
@@ -130,16 +130,10 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
     const known = await servers();
     if (known.some((s) => s.name === name)) throw new ZomroError(`Сервер ${name} уже существует, заказ остановлен`);
     const { ip, autoprolong, price } = form.terms;
-    let source = form.images.length ? 'форма' : 'VPS в этом дата-центре';
-    try {
-      os = (await pickOs({ pricelist, datacenter, current: os, known, form })).id;
-    } catch (err) {
-      if (!err.noImage || !os) throw err;
-      source = 'настройки, образ не подтверждён';
-    }
-    trace(`Zomro — тариф ${pricelist}, IPv4 ${ip.field}=${ip.key}, ОС: ${source}, autoprolong=${autoprolong}, цена формы: ${price ? price + ' EUR за день' : 'не указана'}`);
+    os = (await pickOs({ pricelist, datacenter, current: os, form })).id;
+    trace(`Zomro — тариф ${pricelist}, ДЦ ${datacenter}, IPv4 ${ip.field}=${ip.key}, instances_os=${os} (${form.source}), autoprolong=${autoprolong}, цена формы: ${price ? price + ' EUR за день' : 'не указана'}`);
     // Записать намерение на диск только после проверки имени и до платного запроса.
-    beforeSubmit?.(name, { pricelist, datacenter });
+    beforeSubmit?.(name, { pricelist, datacenter, os });
     let warning;
     try {
       const doc = await zomro.call('instances.order.param', {
@@ -172,7 +166,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
   async function waitFor(name, { timeoutMs = settings.buildTimeout ?? 90 * 60000, everyMs = 15000, reportMs = 5 * 60000, progress, shouldStop, expected, onFound, buildLimitMs } = {}) {
     const started = now();
     const deadline = started + timeoutMs;
-    const buildDeadline = buildLimitMs ? Math.min(started + buildLimitMs, deadline) : Infinity;
+    const buildDeadline = buildLimitMs ? started + buildLimitMs : Infinity;
     // Если общий предел совпал с порогом смены тарифа, один раз уточняем
     // статус на границе. За последний интервал опроса VPS мог уже ожить.
     let finalCheck = buildDeadline === deadline;
@@ -182,7 +176,8 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
     let failure = null;
     let retryAt = started;
     while (now() < deadline || finalCheck) {
-      const last = now() >= deadline;
+      const pollStarted = now();
+      const last = pollStarted >= deadline;
       if (last) finalCheck = false;
       let matches = [];
       if (now() < retryAt) {
@@ -216,7 +211,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
           trace(`Zomro instances — VPS ${found.id}, цена: ${cost ? cost + ' EUR / День' : 'суточная цена не распознана'}${differs ? ' (отличается от формы)' : ''}`);
           return found;
         }
-        if (now() >= buildDeadline && /^(building|creating|provisioning|installing|pending)$/i.test(found.status)) {
+        if (pollStarted >= buildDeadline && /^(building|creating|provisioning|installing|pending)$/i.test(found.status)) {
           shouldStop?.();
           throw new ZomroBuildTimeout(found, buildDeadline - started);
         }
@@ -226,7 +221,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
         progress({ minutes: Math.round((now() - started) / 60000), status: failure?.message ?? (found ? found.status ?? '?' : 'ещё нет в списке') });
       }
       const at = now();
-      const delay = Math.min(everyMs, deadline - at, at < buildDeadline ? buildDeadline - at : Infinity);
+      const delay = Math.min(everyMs, deadline - at, pollStarted < buildDeadline ? buildDeadline - at : Infinity);
       if (delay > 0) await wait(delay);
     }
     const minutes = Math.round(timeoutMs / 60000);
@@ -300,22 +295,8 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
     return out;
   }
 
-  // Форма заказа тарифа в дата-центре (без sok ничего не заказывается). Открылась без ошибки —
-  // тариф заказать можно; нет мест или тариф закрыт — Zomro отвечает ошибкой (ZomroError).
-  //
-  // Образы ОС. На живом аккаунте (14.11.2026) списка образов в форме не оказалось: в ней только
-  // дополнения (addon_*) и автопродление. Поэтому образ ищется так:
-  //   1) список в форме (slist с «os» или «image» в имени) — если Zomro его когда-нибудь отдаст;
-  //   2) тот же запрос с sv_field=instances_os — так BILLmanager догружает зависимые списки;
-  //   3) образ уже купленного сервера в этом дата-центре (instances_os в списке серверов) —
-  //      так был найден номер, по которому заказы проходили.
-  // Номер — любой короткий ключ, не только UUID.
+  // Форма заказа тарифа в дата-центре. Без sok ничего не заказывается.
   const asList = (x) => (Array.isArray(x) ? x : x === undefined || x === null ? [] : [x]);
-  const imagesOf = (doc) => asList(doc?.slist)
-    .filter((l) => /(^|_)(os|image|images|ostempl|template)s?$/i.test(String(l?.name ?? '')))
-    .flatMap((l) => asList(l.val))
-    .map((v) => ({ id: String(v?.key ?? ''), name: String(v?.value ?? v?.$ ?? '').trim() }))
-    .filter((o) => /^[\w.:-]{1,64}$/.test(o.id) && !/^(null|none|0|-1)$/i.test(o.id));
   // имена полей формы из её описания (metadata) — для разбора
   const fieldsOf = (node, out = new Set(), depth = 0) => {
     if (depth > 12 || node === null || typeof node !== 'object') return out;
@@ -333,81 +314,60 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
 
   const formParams = (pricelist, datacenter) => ({ datacenter: String(datacenter), pricelist: String(pricelist), period: '-50' });
 
-  // как есть — для команды order-form: форма и ответ на догрузку списка образов
-  async function orderFormRaw({ pricelist, datacenter }) {
-    const doc = await zomro.call('instances.order.param', formParams(pricelist, datacenter));
-    let sv;
-    try {
-      sv = await zomro.call('instances.order.param', { ...formParams(pricelist, datacenter), sv_field: 'instances_os' });
-    } catch (err) {
-      sv = { error: err.message };
-    }
-    return { form: doc, sv };
-  }
+  // Для диагностики сохраняем обе формы v1 и только список образов из v2.
+  const orderFormRaw = ({ pricelist, datacenter }) => orderForm({ pricelist, datacenter, raw: true });
 
-  async function orderForm({ pricelist, datacenter, validate = false }) {
+  async function orderForm({ pricelist, datacenter, validate = false, raw = false }) {
     const doc = await zomro.call('instances.order.param', formParams(pricelist, datacenter));
     const terms = validate ? orderTerms(doc) : null;
-    let images = imagesOf(doc);
-    let source = 'form';
-    if (!images.length) {
+    const target = { pricelist, datacenter };
+    let images = publicImages(doc, target);
+    let source = 'v1';
+    let sv;
+    if (!images.length || raw) {
       try {
-        images = imagesOf(await zomro.call('instances.order.param', { ...formParams(pricelist, datacenter), sv_field: 'instances_os' }));
-        source = 'sv_field';
+        sv = await zomro.call('instances.order.param', { ...formParams(pricelist, datacenter), sv_field: 'instances_os' });
       } catch (err) {
         if (err.temporary || ['auth', 'access'].includes(err.type)) throw err;
-        // догрузка не поддерживается — не беда, дальше образ купленного сервера
+        sv = { error: err.message };
       }
     }
-    const text = (x) => (typeof x === 'object' && x !== null ? x.value ?? x.msg ?? '' : x ?? '');
-    const note = ['banner', 'msg', 'message', 'warning', 'info']
-      .map((k) => String(text(doc?.[k])).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim())
-      .filter(Boolean)
-      .join('; ')
-      .slice(0, 300);
-    return { images, source, terms, lists: listsOf(doc), fields: fieldsList(doc?.metadata).slice(0, 40), note };
+    if (!images.length) {
+      images = publicImages(sv, target);
+      source = 'v1 sv_field';
+    }
+    if (!images.length) {
+      // v2 только для чтения instances_os. Цена, IPv4, продление и оплата остаются на v1.
+      const catalogue = await zomro.call('v2.instances.order.param', { ...target, order_period: '-50' });
+      images = publicImages(catalogue, target);
+      source = 'v2';
+    }
+    if (raw) return { form: doc, sv, images, source };
+    return { images, source, terms };
   }
 
   async function osImages({ pricelist, datacenter }) {
     return (await orderForm({ pricelist, datacenter })).images;
   }
 
-  // Образы купленных серверов в дата-центре: сначала рабочие, потом прочие
-  function serverImages(list, datacenter) {
-    const seen = new Map();
-    for (const s of [...list].sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active'))) {
-      if (s.os && s.datacenter === String(datacenter) && !seen.has(s.os)) seen.set(s.os, { id: s.os, name: s.osName || `как у сервера ${s.name || s.id}`, from: s.name || s.id });
-    }
-    return [...seen.values()];
-  }
-
-  // Образ для заказа: прежний, если он есть; иначе Ubuntu 24.04, затем 22.04; образ купленного
-  // сервера в этом дата-центре — если ничего другого нет. Форма не открылась — ошибка Zomro как есть.
-  // known — список серверов, если уже получен (check проверяет много тарифов подряд)
-  async function pickOs({ pricelist, datacenter, current = settings.os, known = null, form = null }) {
+  // Настройка — только предпочтение среди доступных образов. Zomro меняет UUID
+  // при обновлениях, в том числе когда название Ubuntu остаётся прежним.
+  async function pickOs({ pricelist, datacenter, current = settings.os, form = null }) {
     form ??= await orderForm({ pricelist, datacenter, validate: true });
-    let images = form.images;
-    let fromServers = false;
-    if (!images.length) {
-      images = serverImages(known ?? (await servers()), datacenter);
-      fromServers = images.length > 0;
+    const images = form.images.filter(o => /^Ubuntu\s+24\.04(?:\s+(?:LTS|x64|amd64|x86_64))*$/i.test(o.name));
+    const selected = images.find(o => o.id === current);
+    if (selected) return selected;
+    if (new Set(images.map(o => o.id)).size !== 1) {
+      const reason = images.length ? 'несколько образов' : 'нет подтверждённого образа';
+      throw new ZomroError(`Тариф ${pricelist}, ДЦ ${datacenter} — ${reason} Ubuntu 24.04. Проверьте order-form ${pricelist} ${datacenter}`);
     }
-    if (!images.length) {
-      const seen = [form.lists.length ? `списки: ${form.lists.join(', ')}` : '', form.fields.length ? `поля: ${form.fields.slice(0, 15).join(', ')}` : ''].filter(Boolean).join('; ') || 'форма пустая';
-      const err = new ZomroError(`Форма заказа тарифа ${pricelist} в дата-центре ${datacenter} открылась, но номера образа ОС в ней нет (${seen}${form.note ? `; Zomro пишет: ${form.note}` : ''}), и в этом дата-центре нет ваших серверов, чей образ можно взять. Пришлите вывод: order-form ${pricelist} ${datacenter}`);
-      err.noImage = true;
-      throw err;
-    }
-    const found = images.find((o) => o.id === current) ?? images.find((o) => /ubuntu.*24\.04/i.test(o.name)) ?? images.find((o) => /ubuntu.*22\.04/i.test(o.name));
-    if (!found) throw new ZomroError(`Для тарифа ${pricelist} нет Ubuntu 24.04 или 22.04 (есть: ${images.slice(0, 6).map((o) => o.name || o.id).join(', ')}) — выберите другой тариф`);
-    return { id: found.id, name: fromServers ? `${found.name} (образ вашего сервера ${found.from})` : found.name };
+    return images[0];
   }
 
   // Какие тарифы можно заказать прямо сейчас: для каждого — форма заказа (только чтение, по
   // запросу на тариф). datacenter — только этот дата-центр. Итог: тариф + can, os или reason.
   async function check({ datacenter = null, list = null } = {}) {
     const all = list ?? (await tariffs());
-    let known = null;
     const out = [];
     for (const t of all.filter((x) => !datacenter || x.datacenter === String(datacenter))) {
       if (!t.available) {
@@ -415,13 +375,11 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
         continue;
       }
       try {
-        const form = await orderForm({ pricelist: t.pricelist, datacenter: t.datacenter, validate: true });
-        if (!form.images.length) known ??= await servers();
-        const os = await pickOs({ pricelist: t.pricelist, datacenter: t.datacenter, known, form });
+        const os = await pickOs({ pricelist: t.pricelist, datacenter: t.datacenter });
         out.push({ ...t, can: true, os });
       } catch (err) {
         if (err.temporary || ['auth', 'access'].includes(err.type)) throw err;
-        out.push({ ...t, can: false, noImage: Boolean(err.noImage), reason: err.noImage ? `форма открыта, номер образа ОС неизвестен — order-form ${t.pricelist} ${t.datacenter}` : err.message });
+        out.push({ ...t, can: false, reason: err.message });
       }
     }
     return out;

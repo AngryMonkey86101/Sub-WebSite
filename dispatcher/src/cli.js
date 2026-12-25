@@ -373,8 +373,15 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       out(`Тариф: ${t.pricelist} — ${t.name}`);
       out(`Цена: ${t.price}${t.discount && t.was ? ` (скидка ${t.discount}, было ${t.was})` : ''}${t.available ? '' : ' — нет в наличии!'}`);
       if (name === 'aeza') out(`Оплата: ${settings.term}`);
-      out(`Образ ОС: ${settings.os || 'Ubuntu 24.04 — подберётся при заказе'}`);
-      if (name === 'zomro') out(`При переезде смена тарифа после ${ZOMRO_BUILD_LIMIT_MS / 60000} мин сборки. Всего до ${MAX_MIGRATION_ORDERS} заказов на переезд.`);
+      if (name === 'zomro') {
+        try {
+          const os = await cloud.pickOs(t);
+          out(`Образ ОС по текущей форме: ${os.name}, ${os.id}`);
+        } catch (err) {
+          out(`⚠️ Образ ОС не подтверждён: ${err.message}`);
+        }
+        out(`При переезде смена тарифа после ${ZOMRO_BUILD_LIMIT_MS / 60000} мин сборки. Всего до ${MAX_MIGRATION_ORDERS} заказов на переезд.`);
+      } else out(`Образ ОС: ${settings.os || 'Ubuntu 24.04 — подберётся при заказе'}`);
       const timeout = name === 'zomro' ? Math.max(ZOMRO_BUILD_LIMIT_MS, settings.buildTimeout) : settings.buildTimeout;
       out(`Общий срок ожидания ответа о готовности VPS при переезде — до ${Math.round(timeout / 60000)} мин, SSH — до ${Math.round(settings.sshTimeout / 60000)} мин`);
       return 0;
@@ -398,7 +405,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
         out('order-form ТАРИФ ДАТАЦЕНТР — номера из available или tariffs');
         return 2;
       }
-      const { form, sv } = await cloud.orderFormRaw({ pricelist, datacenter });
+      const { form, sv, source, images } = await cloud.orderFormRaw({ pricelist, datacenter });
       const mine = (await cloud.servers().catch(() => [])).filter((x) => x.datacenter === datacenter).map((x) => ({ id: x.id, name: x.name, status: x.status, os: x.os, osName: x.osName }));
       out(`Форма заказа тарифа ${pricelist} в дата-центре ${datacenter} (instances.order.param, period=-50, без заказа):`);
       out(`Ключи ответа: ${Object.keys(form ?? {}).join(', ') || 'нет'}`);
@@ -407,6 +414,8 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       out(compact(form));
       out('\nТо же с sv_field=instances_os (догрузка списка образов):');
       out(compact(sv));
+      const ubuntu = images.filter(o => /ubuntu/i.test(o.name));
+      out(`Публичные образы Ubuntu (${source}): ${ubuntu.length ? compact(ubuntu) : 'нет'}`);
       out(`\nВаши серверы в дата-центре ${datacenter} и их образы: ${mine.length ? JSON.stringify(mine) : 'нет'}`);
       out('\nПришлите этот вывод в чат: пароли, почта и телефоны в нём скрыты.');
       return 0;

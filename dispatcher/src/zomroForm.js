@@ -3,6 +3,22 @@ import { ZomroError } from './zomro.js';
 const list = (v) => v == null ? [] : Array.isArray(v) ? v : [v];
 const value = (v) => String(v?.value ?? v?.$ ?? v ?? '').trim();
 
+// Поддержка Zomro подтвердила причину зависания двух заказов с этим образом.
+// Даже если старый UUID остался в .env или в форме, повторно его не оплачиваем.
+const retiredImage = '2140c514-fa2b-4b38-90e4-f9ff394245d1';
+
+function publicImages(doc, { pricelist, datacenter }) {
+  for (const [field, expected] of Object.entries({ pricelist, datacenter })) {
+    const actual = value(doc?.[field]);
+    if (/^\d+$/.test(actual) && actual !== String(expected)) throw new ZomroError(`Zomro вернула форму с другим ${field}`);
+  }
+  return list(doc?.slist).filter(f => f?.name === 'instances_os')
+    .flatMap(f => list(f.val))
+    .filter(v => (v?.depend == null || v.depend === 'pub') && !/^(on|true|1)$/i.test(v?.disabled))
+    .map(v => ({ id: String(v?.key ?? ''), name: value(v) }))
+    .filter(o => /^[\w.:-]{1,64}$/.test(o.id) && !/^(null|none|0|-1)$/i.test(o.id) && o.id.toLowerCase() !== retiredImage);
+}
+
 // Идентификаторы дополнений и их значений относятся к конкретному тарифу.
 // Например, у 7920 в ДЦ 17 значение 320 означает только IPv6, а 321 даёт IPv4.
 function orderTerms(form) {
@@ -42,4 +58,4 @@ function orderReply(doc) {
   return 'в ответе нет однозначного подтверждения заказа';
 }
 
-export { orderTerms, orderReply, dailyPrice };
+export { orderTerms, orderReply, dailyPrice, publicImages };

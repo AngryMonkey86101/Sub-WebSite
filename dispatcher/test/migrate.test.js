@@ -335,7 +335,7 @@ test('переезд: выбранный тариф распродан — за�
 
 // Настоящие выбор тарифа, заказ, опрос Zomro и очередь удаления. Часы и ответы API — тестовые.
 const twenty = 20 * 60000;
-async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false, single = false, cancelRetry = false, offline = false } = {}) {
+async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false, single = false, cancelRetry = false, offline = false, lostImage = false } = {}) {
   const w = await world(name, { fakeAge: true });
   const { config, now, wait, orders } = w;
   config.zomro.pricelist = '7920';
@@ -343,6 +343,7 @@ async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false,
   config.providers = aezaFirst ? ['aeza', 'zomro'] : ['zomro', 'aeza'];
   const cancel = createCancel(w.dataDir, { now });
   const paid = [];
+  const imageReads = [];
   const removed = [];
   const instances = [];
   const fetch = async (_, { body }) => {
@@ -355,14 +356,20 @@ async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false,
         }
         return reply({ elem: instances.map((v, i) => now() - v.at >= readyAfter[i]
           ? { ...v, instance_status: 'active', ip: NEW_IP } : v) });
+      case 'v2.instances.order.param': {
+        const tariff = body.get('pricelist');
+        imageReads.push(tariff);
+        if (body.has('sok') || body.get('datacenter') !== '17' || body.get('order_period') !== '-50') throw Error('неверный запрос каталога');
+        if (lostImage && instances.length) return reply({});
+        return reply({ slist: { name: 'instances_os', val: { key: `os-${tariff}`, depend: 'pub', value: 'Ubuntu 24.04' } } });
+      }
       case 'instances.order.param': {
         const tariff = body.get('pricelist');
         if (!body.has('sok')) {
           if (cancelRetry && instances.length) cancel.request('abort');
           return reply({ slist: [
             { name: 'addon_1', val: { key: '2', value: 'IPv4' } },
-            { name: 'autoprolong', val: { key: '-50', value: '0.36 EUR за день' } },
-            { name: 'instances_os', val: { key: `os-${tariff}`, value: 'Ubuntu 24.04' } }
+            { name: 'autoprolong', val: { key: '-50', value: '0.36 EUR за день' } }
           ] });
         }
         paid.push({ tariff, os: body.get('instances_os'), at: now(), queued: orders.queue().map(q => q.id) });
@@ -383,7 +390,7 @@ async function delayedVps(name, { readyAfter = [Infinity, 0], aezaFirst = false,
     order: async () => { paid.push({ tariff: 'aeza' }); throw Object.assign(Error('нет мест'), { status: 400 }); }
   };
   const worker = () => w.createWorker({ clouds: { zomro, aeza }, cancel });
-  return { ...w, worker, paid, instances, removed, zomro };
+  return { ...w, worker, paid, instances, removed, zomro, imageReads };
 }
 
 test('переезд: через 20 минут первый VPS в очереди до второй оплаты, новый тариф и образ, настройки прежние', async () => {
@@ -392,6 +399,7 @@ test('переезд: через 20 минут первый VPS в очеред�
   assert.equal(result.server.id, '8002');
   assert.deepEqual(w.paid.map(p => [p.tariff, p.os, p.queued]), [['7920', 'os-7920', []], ['7864', 'os-7864', ['8001']]]);
   assert.equal(w.paid[1].at - w.paid[0].at, twenty);
+  assert.deepEqual(w.imageReads, ['7920', '7920', '7864', '7864']);
   assert.notEqual(w.instances[0].servername, w.instances[1].servername);
   assert.equal(w.config.zomro.pricelist, '7920');
   assert.equal(w.state.get('migration').orderNumber, 2);
@@ -400,6 +408,15 @@ test('переезд: через 20 минут первый VPS в очеред�
   assert.deepEqual(w.removed, []);
   await w.orders.sweep({ cloud: w.zomro, notify: async () => {} });
   assert.deepEqual(w.removed, ['8001']);
+});
+
+test('переезд: при смене тарифа каталог перестал отдавать образ — второй оплаты у Zomro нет', async () => {
+  const w = await delayedVps('switch-no-ubuntu', { lostImage: true });
+  w.config.providers = ['zomro'];
+  await assert.rejects(w.worker().migrate(), /нет подтверждённого образа/);
+  assert.deepEqual(w.paid.map(p => p.tariff), ['7920']);
+  assert.deepEqual(w.orders.queue().map(q => q.id), ['8001']);
+  assert.deepEqual(w.log.freezes, []);
 });
 
 test('авария: две зависшие сборки — обе в очереди через 40 минут, третий заказ и заморозка исключены', async () => {
