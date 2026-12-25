@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createZomro, ZomroError, plain } from '../src/zomro.js';
 
@@ -124,6 +125,97 @@ test('Zomro: ошибки — понятным текстом и без паро
   for (const client of [down, html]) {
     await client.call('whoami').catch((err) => assert.ok(!err.message.includes(PASSWORD)));
   }
+});
+
+test('Zomro: повторяем только чтение, учитываем Retry-After и не пишем секреты', async () => {
+  for (const [func, params] of [['instances', {}], ['subaccount', {}], ['instances.order', { period: '-50' }],
+    ['instances.order.param', { pricelist: '7920', period: '-50', datacenter: '17', sv_field: 'instances_os' }],
+    ['v2.instances.order.param', { pricelist: '7920', order_period: '-50', datacenter: '17' }]]) {
+    let attempts = 0;
+    const delays = [], lines = [];
+    const api = createZomro({
+      settings: { user: USER, password: PASSWORD }, wait: async (ms) => delays.push(ms), trace: (s) => lines.push(s),
+      fetch: async (url, opts) => {
+        assert.equal(opts.redirect, 'error');
+        attempts++;
+        if (attempts === 1) throw new TypeError(PASSWORD, { cause: { code: 'EAI_AGAIN' } });
+        if (attempts === 2) return new Response(PASSWORD, { status: 429, headers: { 'Retry-After': '5' } });
+        return Response.json({ doc: { elem: { id: v('42') } } });
+      }
+    });
+    assert.equal((await api.list(func, params))[0].id, '42');
+    assert.deepEqual(delays, [1000, 5000]);
+    assert.match(lines.join(' '), /EAI_AGAIN.*HTTP 429.*HTTP 200/);
+    for (const secret of [USER, PASSWORD, 'authinfo']) assert.ok(!lines.join(' ').includes(secret));
+  }
+});
+
+test('Zomro: тайм-аут fetch с числовым кодом DOMException повторяется только дважды', async () => {
+  let attempts = 0;
+  const api = createZomro({
+    settings: { user: USER, password: PASSWORD },
+    fetch: async () => { attempts++; throw new DOMException('timeout', 'TimeoutError'); },
+    wait: async () => {}
+  });
+  await assert.rejects(api.call('instances'), (err) => err.code === 'TimeoutError' && err.temporary);
+  assert.equal(attempts, 3);
+});
+
+test('Zomro: 503 на заказ, удаление и неизвестные операции не вызывает повторов', async () => {
+  for (const [func, params] of [['instances.order.param', { sok: 'ok' }], ['v2.instances.order.param', { sok: 'ok' }], ['instances.delete', { elid: '456' }],
+    ['instances.order', { sok: 'ok' }], ['instances.order.param', { skipbasket: 'on' }], ['auth', {}]]) {
+    let attempts = 0;
+    const api = createZomro({
+      settings: { user: USER, password: PASSWORD },
+      fetch: async () => { attempts++; return new Response('', { status: 503 }); },
+      wait: async () => assert.fail('операция не должна повторяться')
+    });
+    await assert.rejects(api.call(func, params), (err) => err.status === 503);
+    assert.equal(attempts, 1);
+  }
+});
+
+test('Zomro: отказ API и отражённые поля заказа не раскрывают пароль или токен', async () => {
+  const root = 'RootA43#%+=secret';
+  const lines = [];
+  const api = createZomro({
+    settings: { user: USER, password: PASSWORD }, trace: (line) => lines.push(line),
+    fetch: async () => Response.json({ doc: { error: { $type: 'value',
+      msg: v(`Нет мест ${USER}:${PASSWORD} ${root} ${encodeURIComponent(root)} token=${SESSION}`) } } })
+  });
+  await assert.rejects(api.call('instances.order.param', { password: root, sok: 'ok' }), (err) => {
+    lines.push(err.message);
+    return err.type === 'value' && err.status === 200 && err.message.includes('Нет мест');
+  });
+  for (const secret of [root, encodeURIComponent(root), USER, PASSWORD, SESSION]) assert.ok(!lines.join(' ').includes(secret));
+});
+
+test('check-zomro-api.sh: только чтение действующего API, без секретов, адресов и суммы баланса', () => {
+  const script = readFileSync(new URL('../scripts/check-zomro-api.sh', import.meta.url), 'utf8');
+  const code = script.split("<<'JS'\n")[1].split('\nJS')[0];
+  const mock = `
+    globalThis.fetch = async (url, { body }) => {
+      if (body.has('sok') || body.has('password')) throw Error();
+      const doc = {
+        subaccount: { elem: { balance: '23.999 EUR' } },
+        instances: { elem: { ip: '192.0.2.254', datacenter: '17', pricelist_id: '7920', cost: '0.31 EUR / День' } },
+        'instances.order': { list: { elem: { pricelist: '7920' } } },
+        'instances.order.param': { addon_7926: '321', slist: [
+          { name: 'addon_7926', val: { key: '321', value: 'IPv4' } },
+          { name: 'autoprolong', val: { key: '-50', value: '0.3051 EUR за день' } }
+        ] }
+      }[body.get('func')];
+      if (!doc) throw Error();
+      return Response.json({ doc: { ...doc, secret: body.get('authinfo') } });
+    };\n`;
+  const r = spawnSync(process.execPath, ['--input-type=module'], {
+    cwd: new URL('../', import.meta.url), input: mock + code, encoding: 'utf8',
+    env: { PORTAL_HOST: 'test.duckdns.org', ZOMRO_USER: USER, ZOMRO_PASSWORD: PASSWORD, ZOMRO_PRICELIST: '7920' }
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /0\.31 EUR \/ День[\s\S]*текущий найден[\s\S]*addon_7926=321 IPv4[\s\S]*autoprolong=-50 0\.3051 EUR за день/);
+  assert.equal(r.stdout.match(/HTTP 200/g).length, 5);
+  for (const secret of [USER, PASSWORD, '23.999', '192.0.2.254']) assert.ok(!r.stdout.includes(secret));
 });
 
 test('шаг 0: скрипт проверки — только чтение, в выводе нет пароля и личных данных', async () => {

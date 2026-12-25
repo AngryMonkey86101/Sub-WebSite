@@ -1,6 +1,6 @@
 import { createConnection } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { notReady } from './cloud.js';
+import { notReady, ZomroBuildTimeout } from './cloud.js';
 import { stopper, CancelledError } from './cancel.js';
 
 // Пробный заказ у Zomro (команда zomro-test, этап 4): заказать сервер, дождаться IP, войти по
@@ -22,22 +22,40 @@ function tcpOpen(host, port, timeoutMs = 5000) {
 }
 
 // orders — учёт заказов (orders.js): если тест прервётся, служба удалит брошенный сервер сама
-async function zomroTest({ cloud, run, notify, orders = null, cancel = null, out = console.log, now = () => Date.now(), wait = sleep, tcp = tcpOpen, buildTimeoutMs = 90 * 60000, sshTimeoutMs = 20 * 60000 }) {
+async function zomroTest({ cloud, run, notify, orders = null, protects, cancel = null, out = console.log, now = () => Date.now(), wait = sleep, tcp = tcpOpen, buildTimeoutMs = 90 * 60000, sshTimeoutMs = 20 * 60000 }) {
   const started = now();
   const minutes = () => `${Math.max(1, Math.round((now() - started) / 60000))} мин`;
   const { amount, currency } = await cloud.balance();
   out(`Баланс: ${amount} ${currency}`);
   if (amount < 0.5) throw new Error(`На балансе ${amount} ${currency} — пополните хотя бы до 1 EUR`);
 
-  const ordered = await cloud.order();
   // до этого срока заказ ждёт сам тест; потом, если сервер так и остался, его удалит служба
-  orders?.track(ordered.name, { until: now() + buildTimeoutMs + sshTimeoutMs + 15 * 60000, provider: cloud.provider ?? 'zomro' });
-  out(`✓ Заказ отправлен: ${ordered.name}. Жду сборку до ${Math.round(buildTimeoutMs / 60000)} мин`);
+  const tracking = { until: now() + buildTimeoutMs + sshTimeoutMs + 15 * 60000, provider: cloud.provider ?? 'zomro' };
+  let submitted = null;
+  let ordered;
+  try {
+    ordered = await cloud.order({}, (name, terms) => {
+      orders?.reserve(name, { ...tracking, ...terms });
+      submitted = name;
+    });
+  } catch (err) {
+    if (submitted && err.rejected) orders?.done(submitted);
+    throw err;
+  }
+  if (!submitted) orders?.track(ordered.name, tracking);
+  if (ordered.warning) out(`⚠️ ${ordered.name}: ${ordered.warning}. Проверяю список VPS без повторного заказа.`);
+  else out(`✓ Заказ отправлен: ${ordered.name}. Жду сборку до ${Math.round(buildTimeoutMs / 60000)} мин`);
   let server = null;
   try {
     server = await cloud.waitFor(ordered.name, {
       timeoutMs: buildTimeoutMs,
+      buildLimitMs: orders && cloud.provider === 'zomro' ? buildTimeoutMs : undefined,
       shouldStop: stopper(cancel, now()),
+      expected: ordered.expected,
+      onFound: (s) => {
+        server = s;
+        orders?.track(ordered.name, { ...tracking, id: s.id });
+      },
       progress: ({ minutes: m, status }) => out(`  … собирается ${m} мин, состояние: ${status}`)
     });
     out(`✓ Сервер активен: id ${server.id}, IP ${server.ip} — через ${minutes()}`);
@@ -60,12 +78,31 @@ async function zomroTest({ cloud, run, notify, orders = null, cancel = null, out
   } catch (err) {
     // причину — сразу в вывод: дальше её не заслонит ошибка удаления
     out(`✗ ${err.message} (через ${minutes()} после заказа)`);
+    if (err instanceof ZomroBuildTimeout && orders) {
+      // Пока идёт сборка, Zomro запрещает удаление. Дальше за VPS следит служба.
+      ordered.abandoned = true;
+      const target = err.server;
+      if (target.name !== ordered.name || target.id !== server?.id ||
+          !orders.queueStalledTest(target, { protects, finished: true })) {
+        throw new Error(`Не удалось безопасно перенести ${ordered.name} в очередь. Проверьте servers.`);
+      }
+      err.queuedTest = { name: target.name, id: target.id };
+      const message = `Пробный VPS ${target.name} (id ${target.id}) в очереди на удаление. До удаления возможны списания.`;
+      out(message);
+      await notify(`⚠️ ${message}`);
+    }
+    if (err.unconfirmed) {
+      ordered.abandoned = true;
+      if (server) out(`⚠️ Состояние ${ordered.name} не подтверждено. Запись сохранена для проверки.`);
+      else out(orders
+        ? `⚠️ Сервер ${ordered.name} так и не появился в списке. Если Zomro соберёт его позже, диспетчер удалит его сам (проверяет раз в 10 минут)`
+        : `⚠️ Проверьте заказ ${ordered.name} в кабинете Zomro`);
+    }
     // отменили ожидание: собирающийся сервер — в очередь на удаление, ждать его здесь не нужно
     if (err instanceof CancelledError && orders) {
+      ordered.abandoned = true;
       const r = await orders.abandon({ cloud, provider: cloud.provider ?? 'zomro', name: ordered.name });
       out(r.queued ? `  ${ordered.name} (id ${r.id}) — в очереди на удаление: служба удалит его после сборки` : `  ${ordered.name} ещё не виден у хостера — уборка удалит его, когда появится`);
-      server = null;
-      ordered.abandoned = true;
     }
     throw err;
   } finally {

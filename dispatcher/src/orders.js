@@ -1,15 +1,16 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { isZomroBuilding } from './zomro.js';
 
 // Учёт серверов, которые нужно будет удалить. Два вида записей:
 //
-//   заказ диспетчера (по имени family-vpn-…) — пишется сразу после отправки заказа. Zomro собирает
+//   заказ диспетчера (по имени family-vpn-…) — для Zomro пишется до отправки заказа. Zomro собирает
 //   сервер долго, заказ может прерваться: оборвалась сессия с тестом, перезапустился контейнер,
 //   сервер появился в списке уже после того, как его перестали ждать. Когда срок записи (until)
 //   выходит, служба удаляет такой сервер сама. Принятый в работу сервер из учёта вычёркивается;
 //
-//   очередь на удаление (purpose: manual, по номеру у хостера) — серверы, которые вы выбрали в меню
-//   («Удаление серверов»). Пока сервер собирается, хостер удалить его не даёт — служба следит
+//   очередь на удаление (purpose: manual, по номеру у хостера) — серверы из меню
+//   и брошенные заказы. Пока сервер собирается, хостер удалить его не даёт — служба следит
 //   за состоянием и удаляет, как только можно. Сюда можно поставить и сервер, созданный не
 //   диспетчером, — только явно (foreign).
 //
@@ -22,6 +23,19 @@ const MANUAL = /^manual-(zomro|aeza)-\d{1,12}$/;
 // пока сервер в этих состояниях, хостер его не удалит — ждём без шума
 const BUILDING = /activation|building|creating|install|processing|pending|wait|new|order/i;
 
+// Не подменять известный id одноимённым VPS. Пока id нет, сверяем
+// параметры из заявки. При неоднозначности не разрешаем удаление.
+function lookupOrder(servers, entry) {
+  const matches = servers.filter((s) => entry.id ? s.id === entry.id : s.name === entry.name);
+  const [server] = matches;
+  const conflict = matches.length > 1 || (server && (
+    (entry.pricelist && server.pricelist !== entry.pricelist) ||
+    (entry.datacenter && server.datacenter !== entry.datacenter) ||
+    ((entry.purpose !== 'manual' || entry.fromTest) && entry.id && server.name !== entry.name)
+  ));
+  return { server, conflict };
+}
+
 function createOrders(dataDir, { now = () => Date.now() } = {}) {
   const dir = join(dataDir, 'orders');
   const keyOf = (entry) => (entry.purpose === 'manual' ? `manual-${entry.provider}-${entry.id}` : entry.name);
@@ -30,9 +44,16 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
     return join(dir, `${key}.json`);
   };
 
-  function write(entry) {
+  function write(entry, flag = 'w') {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(file(keyOf(entry)), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    writeFileSync(file(keyOf(entry)), `${JSON.stringify(entry)}\n`, { mode: 0o600, flag });
+  }
+
+  // Запись без пароля. Другой процесс не должен перезаписать одноимённый заказ.
+  function reserve(name, { until, provider, pricelist, datacenter }) {
+    const pending = list().find((e) => e.provider === provider && e.purpose === 'pending' && e.until > now());
+    if (pending) throw new Error(`Итог заказа ${pending.name} ещё неизвестен. Проверьте кабинет Zomro перед новым заказом`);
+    write({ name, purpose: 'pending', provider, pricelist, datacenter, orderedAt: now(), until }, 'wx');
   }
 
   // заказ диспетчера; provider — у какого хостера (zomro, aeza): удалять — там же
@@ -40,10 +61,11 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
     write({ name, purpose, provider, ...(id ? { id: String(id) } : {}), orderedAt: now(), until });
   }
 
-  // в очередь на удаление — выбранный вами сервер (номер у хостера)
-  function enqueue({ provider, id, name = '', foreign = false }) {
+  // В очередь на удаление по номеру у хостера.
+  function enqueue({ provider, id, name = '', foreign = false, fromTest = false }) {
     if (!['zomro', 'aeza'].includes(provider) || !/^\d{1,12}$/.test(String(id))) throw new Error('Нужны хостер (zomro, aeza) и номер сервера');
-    write({ purpose: 'manual', provider, id: String(id), name, foreign: Boolean(foreign), orderedAt: now(), until: now() });
+    write({ purpose: 'manual', provider, id: String(id), name, foreign: Boolean(foreign), orderedAt: now(), until: now(),
+      ...(fromTest ? { fromTest: true } : {}) }, fromTest ? 'wx' : 'w');
   }
 
   function done(name) {
@@ -73,6 +95,24 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
 
   const queue = () => list().filter((e) => e.purpose === 'manual');
 
+  // При завершении теста ID подтверждён последним опросом. После перезапуска
+  // переносим только просроченную запись test с уже известным ID.
+  function queueStalledTest(server, { protects = () => false, finished = false } = {}) {
+    const { id, name, provider } = server;
+    if (provider !== 'zomro' || !server.ours || !SAFE.test(name) || !/^\d{1,12}$/.test(id) ||
+        !isZomroBuilding(server.status) || protects(provider, server)) return false;
+    const entries = list();
+    const entry = entries.find(e => e.provider === provider && e.purpose === 'test' && e.name === name);
+    if (!entry || entry.id !== id || (!finished && (!Number.isFinite(entry.until) || entry.until > now()))) return false;
+    if (entries.some(e => e.provider === provider && e.id === id && e !== entry && e.purpose !== 'manual')) return false;
+    const existing = entries.find(e => e.provider === provider && e.id === id && e.purpose === 'manual');
+    if (existing && (existing.name !== name || existing.foreign)) return false;
+    // Сначала создаём очередь. При сбое записи исходный заказ остаётся на месте.
+    if (!existing) enqueue({ provider, id, name, fromTest: true });
+    done(name);
+    return true;
+  }
+
   // Уборка: записи с вышедшим сроком. Сервер нашёлся — удалить (собирается — подождать);
   // заказ диспетчера не нашёлся — ждать ещё сутки (мог застрять у хостера), потом забыть;
   // из очереди сервер исчез — значит, удалён (вами или хостером).
@@ -98,9 +138,24 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
       }
       const manual = entry.purpose === 'manual';
       const label = manual ? `${entry.name || entry.id} (id ${entry.id})` : entry.name;
-      const server = lists[provider].find((s) => (entry.id ? s.id === entry.id : s.name === entry.name));
+      const { server, conflict } = lookupOrder(lists[provider], entry);
+      if (conflict) {
+        waiting.push(label);
+        if (!entry.alerted) {
+          write({ ...entry, alerted: now(), error: 'неоднозначное соответствие заказу' });
+          await notify(`⚠️ Проверьте ${label} в кабинете хостера. Не удалось однозначно определить VPS для удаления.`);
+        }
+        continue;
+      }
       if (server && protects(provider, server)) continue;
       const status = server?.status ?? null;
+      if (provider === 'zomro' && entry.purpose === 'test' && entry.id && server && isZomroBuilding(status)) {
+        waiting.push(label);
+        if (stalledServer(entry, lists[provider]) && queueStalledTest(server, { protects })) {
+          await notify(`🗑 Пробный VPS ${entry.name} (id ${server.id}) ещё собирается. Перенёс в очередь на удаление.`);
+        }
+        continue;
+      }
       if (server && (server.ours || (manual && entry.foreign)) && !/delet/i.test(status ?? '')) {
         try {
           await target.remove(server.id, { allow: manual && entry.foreign ? server.id : null });
@@ -144,17 +199,30 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
   // удаление по номеру; ещё не виден — запись заказа с вышедшим сроком: уборка удалит его, когда
   // он появится. Возвращает, что сделано.
   async function abandon({ cloud, provider, name }) {
-    const found = (await cloud.servers().catch(() => [])).find((s) => s.name === name);
-    if (found) {
+    const entry = list().find((e) => e.purpose !== 'manual' && e.provider === provider && e.name === name);
+    const { server: found, conflict } = lookupOrder(await cloud.servers().catch(() => []), entry ?? { name });
+    if (found && !conflict) {
       enqueue({ provider, id: found.id, name });
       done(name);
       return { queued: true, id: found.id, status: found.status };
     }
-    track(name, { until: now(), purpose: 'abandoned', provider });
+    // После ошибки чтения или конфликта не теряем id, тариф и дата-центр.
+    write({ orderedAt: now(), name, provider, ...entry, until: now(), purpose: 'abandoned' });
+    if (conflict) throw new Error(`Нельзя однозначно определить ${name} для удаления. Проверьте кабинет хостера.`);
     return { queued: false };
   }
 
-  return { track, enqueue, dequeue, done, list, queue, sweep, abandon };
+  return { reserve, track, enqueue, dequeue, done, list, queue, sweep, abandon, queueStalledTest };
 }
 
-export { createOrders };
+// Для старых записей переезда без ID имя должно встречаться ровно один раз.
+// При известном ID исключаем также дубли имени с другим ID и наоборот.
+function stalledServer(entry, servers) {
+  if (entry.provider !== 'zomro' || !SAFE.test(entry.name)) return null;
+  const { server, conflict } = lookupOrder(servers, entry);
+  if (conflict || !server?.ours || server.provider !== 'zomro' || !/^\d{1,12}$/.test(server.id) ||
+      !isZomroBuilding(server.status) || servers.some(s => s !== server && (s.id === server.id || s.name === entry.name))) return null;
+  return server;
+}
+
+export { createOrders, stalledServer };

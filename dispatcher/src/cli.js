@@ -1,6 +1,7 @@
 import { loadConfig, ConfigError } from './config.js';
 import { createDispatcher, keysHelp } from './app.js';
 import { zomroTest } from './zomroTest.js';
+import { MAX_MIGRATION_ORDERS, ZOMRO_BUILD_LIMIT_MS } from './tariffPick.js';
 import { msk, span, ago, lastMove } from './schedule.js';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { abandonMigration } from './hang.js';
@@ -271,7 +272,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       d.cancel.request(mode);
       if (building) {
         const rest = config.providers.slice(config.providers.indexOf(m.provider ?? config.providers[0]) + 1);
-        out(mode === 'abort' || !rest.length
+        out(mode === 'abort' || !rest.length || m.orderNumber >= MAX_MIGRATION_ORDERS
           ? `✓ Переезд будет отменён в течение 15 секунд: заказ ${m.server ?? ''} — в очередь на удаление, старый сервер не трогали`
           : `✓ Ожидание сборки у ${NAMES[m.provider] ?? m.provider} будет отменено в течение 15 секунд: заказ ${m.server ?? ''} — в очередь на удаление, следующий хостер — ${NAMES[rest[0]]}`);
       } else {
@@ -372,8 +373,17 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       out(`Тариф: ${t.pricelist} — ${t.name}`);
       out(`Цена: ${t.price}${t.discount && t.was ? ` (скидка ${t.discount}, было ${t.was})` : ''}${t.available ? '' : ' — нет в наличии!'}`);
       if (name === 'aeza') out(`Оплата: ${settings.term}`);
-      out(`Образ ОС: ${settings.os || 'Ubuntu 24.04 — подберётся при заказе'}`);
-      out(`Ожидание сборки: до ${Math.round(settings.buildTimeout / 60000)} мин, SSH — до ${Math.round(settings.sshTimeout / 60000)} мин`);
+      if (name === 'zomro') {
+        try {
+          const os = await cloud.pickOs(t);
+          out(`Образ ОС по текущей форме: ${os.name}, ${os.id}`);
+        } catch (err) {
+          out(`⚠️ Образ ОС не подтверждён: ${err.message}`);
+        }
+        out(`При переезде смена тарифа после ${ZOMRO_BUILD_LIMIT_MS / 60000} мин сборки. Всего до ${MAX_MIGRATION_ORDERS} заказов на переезд.`);
+      } else out(`Образ ОС: ${settings.os || 'Ubuntu 24.04 — подберётся при заказе'}`);
+      const timeout = name === 'zomro' ? Math.max(ZOMRO_BUILD_LIMIT_MS, settings.buildTimeout) : settings.buildTimeout;
+      out(`Общий срок ожидания ответа о готовности VPS при переезде — до ${Math.round(timeout / 60000)} мин, SSH — до ${Math.round(settings.sshTimeout / 60000)} мин`);
       return 0;
     }
     case 'tariff-check': {
@@ -395,7 +405,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
         out('order-form ТАРИФ ДАТАЦЕНТР — номера из available или tariffs');
         return 2;
       }
-      const { form, sv } = await cloud.orderFormRaw({ pricelist, datacenter });
+      const { form, sv, source, images } = await cloud.orderFormRaw({ pricelist, datacenter });
       const mine = (await cloud.servers().catch(() => [])).filter((x) => x.datacenter === datacenter).map((x) => ({ id: x.id, name: x.name, status: x.status, os: x.os, osName: x.osName }));
       out(`Форма заказа тарифа ${pricelist} в дата-центре ${datacenter} (instances.order.param, period=-50, без заказа):`);
       out(`Ключи ответа: ${Object.keys(form ?? {}).join(', ') || 'нет'}`);
@@ -404,6 +414,8 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       out(compact(form));
       out('\nТо же с sv_field=instances_os (догрузка списка образов):');
       out(compact(sv));
+      const ubuntu = images.filter(o => /ubuntu/i.test(o.name));
+      out(`Публичные образы Ubuntu (${source}): ${ubuntu.length ? compact(ubuntu) : 'нет'}`);
       out(`\nВаши серверы в дата-центре ${datacenter} и их образы: ${mine.length ? JSON.stringify(mine) : 'нет'}`);
       out('\nПришлите этот вывод в чат: пароли, почта и телефоны в нём скрыты.');
       return 0;
@@ -501,6 +513,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
       const phases = { start: 'начало', building: 'хостер собирает сервер', ssh: 'жду SSH на новом сервере', prepare: 'подготовка нового сервера', prepared: 'новый сервер готов, жду времени смены', freeze: 'заморозка старого', finish: 'перенос портала и имён', verify: 'проверка из РФ', done: '✓ закончен', failed: '✗ не удался' };
       out(`Переезд ${m.reason ?? ''}: ${phases[m.phase] ?? m.phase}`);
       out(`Начат: ${msk(m.startedAt)}${m.finishedAt ? `, закончен: ${msk(m.finishedAt)}` : `, обновлён: ${msk(m.updatedAt)}`}`);
+      if (m.orderNumber) out(`Заказ ${m.orderNumber} из ${MAX_MIGRATION_ORDERS}, ${NAMES[m.provider]}, тариф ${m.tariff}`);
       if (m.server) out(`Новый сервер: ${m.server}${m.ip ? `, IP ${m.ip}` : ''}`);
       if (m.error) out(`Ошибка: ${m.error}`);
       return 0;
@@ -569,10 +582,10 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
     case 'zomro-test': {
       const { name, cloud, settings } = command === 'zomro-test' ? pick('zomro') : pick();
       if (!argv.includes('--yes')) {
-        out(`Пробный заказ: сервер у ${NAMES[name]} будет заказан по выбранному тарифу, проверен и сразу удалён.\nСтоит несколько центов с баланса. Если уверены: ${command} --yes${command === 'cloud-test' ? ' [--provider aeza]' : ''}`);
+        out(`Пробный заказ: после проверки сервера у ${NAMES[name]} диспетчер запросит его удаление. До удаления возможны списания.\nДля подтверждения выполните ${command} --yes${command === 'cloud-test' ? ' [--provider aeza]' : ''}`);
         return 2;
       }
-      const r = await zomroTest({ cloud, run: d.run, notify: d.notify, orders: d.orders, cancel: d.cancel, out, buildTimeoutMs: settings.buildTimeout, sshTimeoutMs: settings.sshTimeout });
+      const r = await zomroTest({ cloud, run: d.run, notify: d.notify, orders: d.orders, protects: d.planned.protects, cancel: d.cancel, out, buildTimeoutMs: settings.buildTimeout, sshTimeoutMs: settings.sshTimeout });
       await d.notify(r.ok ? `Пробный заказ у ${NAMES[name]} прошёл: сервер заказан, активирован, вход по паролю работает, сервер удалён.` : `⚠️ Пробный заказ у ${NAMES[name]}: сервер удалён не до конца — проверьте кабинет.`);
       return r.ok ? 0 : 1;
     }
