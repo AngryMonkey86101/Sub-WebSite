@@ -64,10 +64,11 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
   }
 
   // В очередь на удаление по номеру у хостера.
-  function enqueue({ provider, id, name = '', foreign = false, fromTest = false, paidUntil, deleteRequestedAt }) {
+  function enqueue({ provider, id, name = '', foreign = false, fromTest = false, paidUntil, deleteRequestedAt },
+    { exclusive = false, status } = {}) {
     if (!['zomro', 'aeza'].includes(provider) || !/^\d{1,12}$/.test(String(id))) throw new Error('Нужны хостер (zomro, aeza) и номер сервера');
     write({ purpose: 'manual', provider, id: String(id), name, foreign: Boolean(foreign), orderedAt: now(), until: now(), paidUntil, deleteRequestedAt,
-      ...(fromTest ? { fromTest: true } : {}) }, fromTest ? 'wx' : 'w');
+      ...(status ? { status, checkedAt: now() } : {}), ...(fromTest ? { fromTest: true } : {}) }, exclusive || fromTest ? 'wx' : 'w');
   }
 
   function done(name) {
@@ -103,20 +104,30 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
     billing.record(server, { at: tracking.purchasedAt, price: tracking.price });
   }
 
-  // При завершении теста ID подтверждён последним опросом. После перезапуска
-  // переносим только просроченную запись test с уже известным ID.
-  function queueStalledTest(server, { protects = () => false, finished = false } = {}) {
+  // Тест всегда требует известного ID. Только уборка может передать старый заказ
+  // переезда без ID после однозначной сверки со списком Zomro в stalledServer.
+  const queueStalledTest = (server, options) => queueStalled(server, null, options);
+
+  function queueStalled(server, expected, { protects = () => false, finished = false } = {}) {
     const { id, name, provider } = server;
     if (provider !== 'zomro' || !server.ours || !SAFE.test(name) || !/^\d{1,12}$/.test(id) ||
         !isZomroBuilding(server.status) || protects(provider, server)) return false;
     const entries = list();
-    const entry = entries.find(e => e.provider === provider && e.purpose === 'test' && e.name === name);
-    if (!entry || entry.id !== id || (!finished && (!Number.isFinite(entry.until) || entry.until > now()))) return false;
+    const purpose = expected?.purpose ?? 'test';
+    const entry = entries.find(e => e.provider === provider && e.purpose === purpose && e.name === name);
+    if (!entry || (entry.id == null ? purpose !== 'migration' : entry.id !== id)) return false;
+    // Пока проверяли API и DNS, другой процесс мог заменить или продлить заказ.
+    if (expected && (expected.id !== entry.id || expected.orderedAt !== entry.orderedAt || expected.until !== entry.until)) return false;
+    if (!finished && (!Number.isFinite(entry.until) || entry.until > now())) return false;
     if (entries.some(e => e.provider === provider && e.id === id && e !== entry && e.purpose !== 'manual')) return false;
+    if (entries.some(e => e.provider === provider && e.name === name && e.id && e.id !== id)) return false;
     const existing = entries.find(e => e.provider === provider && e.id === id && e.purpose === 'manual');
     if (existing && (existing.name !== name || existing.foreign)) return false;
     // Сначала создаём очередь. При сбое записи исходный заказ остаётся на месте.
-    if (!existing) enqueue({ provider, id, name, fromTest: true, paidUntil: firstDeadline(server, entry.purchasedAt) });
+    if (!existing) {
+      const paidUntil = firstDeadline({ paidUntil: server.paidUntil ?? entry.paidUntil }, entry.purchasedAt);
+      enqueue({ provider, id, name, fromTest: purpose === 'test', paidUntil }, { exclusive: true, status: server.status });
+    }
     done(name);
     return true;
   }
@@ -184,12 +195,25 @@ function createOrders(dataDir, { now = () => Date.now() } = {}) {
         waiting.push(label);
         continue;
       }
-      if (provider === 'zomro' && entry.purpose === 'test' && entry.id && server && isZomroBuilding(status)) {
-        waiting.push(label);
-        if (stalledServer(entry, lists[provider]) && queueStalledTest(server, { protects })) {
-          await notify(`🗑 Пробный VPS ${entry.name} (id ${server.id}) ещё собирается. Перенёс в очередь на удаление.`);
+      if (provider === 'zomro' && server && isZomroBuilding(status)) {
+        if (manual && (server.ours || entry.foreign)) {
+          write({ ...entry, checkedAt: now(), status, error: null });
+          waiting.push(label);
+          continue;
         }
-        continue;
+        if (entry.purpose === 'migration' || (entry.purpose === 'test' && entry.id)) {
+          waiting.push(label);
+          if (!stalledServer(entry, lists[provider])) continue;
+          try {
+            if (!await canRemove(provider, server, entry) || !queueStalled(server, entry, { protects })) continue;
+          } catch (err) {
+            log.error?.(`Уборка: не удалось перенести ${label} в очередь на удаление: ${err.message}`);
+            continue;
+          }
+          const kind = entry.purpose === 'test' ? 'Пробный VPS' : 'VPS незавершённого переезда';
+          await notify(`🗑 ${kind} ${entry.name} (id ${server.id}) ещё собирается. Перенёс в очередь на удаление.`);
+          continue;
+        }
       }
       if (server && (server.ours || (manual && entry.foreign))) {
         try {

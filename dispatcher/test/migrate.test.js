@@ -518,6 +518,9 @@ test('переезд: через 20 минут первый VPS в очеред�
   assert.ok(w.log.notes.some(line => line.includes('меняю тариф 7920 на 7864')));
   assert.deepEqual(w.removed, []);
   await w.orders.sweep({ cloud: w.zomro, notify: async () => {} });
+  assert.deepEqual(w.removed, [], 'во время сборки Zomro не принимает удаление');
+  w.instances[0].instance_status = 'active';
+  await w.orders.sweep({ cloud: w.zomro, notify: async () => {} });
   assert.deepEqual(w.removed, ['8001']);
 });
 

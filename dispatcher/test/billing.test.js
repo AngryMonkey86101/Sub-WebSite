@@ -91,6 +91,40 @@ function fixture(t) {
     setTime: delta => { time = start + delta; }, servers: list => { rows = list; }, dns: ip => { vpn = ip; }, offline: () => { fail = true; } };
 }
 
+test('очередь: после перезапуска подхватываем просроченный переезд Zomro старого формата без ID', async t => {
+  const w = fixture(t);
+  const server = { ...vps, id: '7447822', name: 'family-vpn-20261224-2056', status: 'building', ip: null,
+    paidUntil: Date.parse('2026-12-25T20:56:00Z') };
+  w.servers([server, replacement]);
+  // Старая версия записывала только имя, хостера и срок уборки. Последний переезд уже другой.
+  w.setTime(Date.parse('2026-12-24T20:56:00Z') - start);
+  w.orders.track(server.name, { purpose: 'migration', provider: 'zomro', until: Date.parse('2026-12-25T00:46:00Z') });
+  await w.tick();
+  assert.deepEqual(w.orders.queue(), []);
+  w.setTime(day);
+  await w.setup().tick();
+  const [entry] = w.orders.queue();
+  assert.equal(entry?.id, server.id);
+  assert.equal(entry.name, server.name);
+  assert.equal(entry.status, 'building');
+  assert.equal(entry.paidUntil, server.paidUntil);
+  assert.equal(entry.foreign, false);
+  assert.equal(entry.fromTest, undefined);
+  assert.deepEqual(w.orders.list(), [entry]);
+  await w.setup().tick();
+  assert.equal(w.requests(), 0);
+  assert.equal(w.notes.filter(l => /Перенёс в очередь/.test(l)).length, 1);
+  w.servers([{ ...server, status: 'active', ip: vps.ip }, replacement]);
+  w.setTime(day + 10 * MINUTE);
+  await w.tick();
+  assert.equal(w.requests(), 1);
+  assert.ok(w.orders.queue()[0].deleteRequestedAt);
+  w.servers([replacement]);
+  w.setTime(day + 11 * MINUTE);
+  await w.tick();
+  assert.deepEqual(w.orders.list(), []);
+});
+
 test('очередь: проверка каждую минуту, deleting остаётся в очереди до исчезновения, даже после перезапуска', async t => {
   const w = fixture(t);
   w.orders.track(vps.name, { ...vps, purpose: 'old', until: start + 23 * HOUR, replacement });
