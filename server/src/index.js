@@ -59,6 +59,13 @@ telegram.start({
 });
 const server = createServer(createApp({ portal, config, telegram, watchdog, heartbeat, backup, reboot, shop, traffic }));
 
+// Продление могло пройти во время заморозки старого портала. Проверить сразу
+// при старте, до первой уборки просроченных мест, не задерживая запуск HTTP.
+let shuttingDown = false;
+const checkPayments = () => shop.poll().catch((err) => console.error('Ошибка проверки платежей:', err?.message));
+const initialPayments = checkPayments();
+const payments = setInterval(checkPayments, MINUTE);
+
 const sweep = async () => {
   heartbeat.check();
   // бэкап раз в сутки; идёт в фоне и уборку не задерживает
@@ -70,7 +77,8 @@ const sweep = async () => {
   }
   // конец срока у покупателей и брошенные заказы
   try {
-    await shop.sweep();
+    await initialPayments;
+    if (!shuttingDown) await shop.sweep();
   } catch (err) {
     console.error('Ошибка уборки продаж:', err?.message);
   }
@@ -91,8 +99,6 @@ const countTraffic = async () => {
 };
 countTraffic();
 const trafficTimer = setInterval(countTraffic, LIMITS.trafficInterval);
-// платежи ЮKassa — раз в минуту, на случай если уведомление не дошло
-const payments = setInterval(() => shop.poll().catch((err) => console.error('Ошибка проверки платежей:', err?.message)), MINUTE);
 
 server.listen(config.port, () => {
   console.log(`Портал слушает порт ${config.port}, адрес ${config.publicUrl}, протоколы: ${config.protocols.join(', ')}`);
@@ -103,15 +109,18 @@ server.listen(config.port, () => {
 });
 
 const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   clearInterval(timer);
   clearInterval(payments);
   clearInterval(trafficTimer);
   reboot.stop();
-  await Promise.all([telegram.stop(), watchdog.stop()]);
-  server.close(() => {
-    db.close();
-    process.exit(0);
-  });
+  // Не принимать новые запросы. Дождаться текущей выдачи ключей через
+  // HTTP и Telegram, а также фоновых обработчиков уведомлений об оплате.
+  const closed = new Promise(resolve => server.close(resolve));
+  await Promise.all([closed, telegram.stop(), watchdog.stop(), shop.stopPayments()]);
+  db.close();
+  process.exit(0);
 };
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
