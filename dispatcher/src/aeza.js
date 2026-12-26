@@ -170,6 +170,7 @@ function createAeza({ settings, fetch = globalThis.fetch, now = () => Date.now()
         pricelist: String(p.id),
         name: p.name ?? '',
         price: term ? `${prices[term]} EUR за ${TERM_NAME[term] ?? term}` : '?',
+        termPrice: prices[want] ?? null,
         perDay,
         was: null,
         discount: null,
@@ -244,7 +245,8 @@ function createAeza({ settings, fetch = globalThis.fetch, now = () => Date.now()
   }
 
   // Готов: активен, есть IPv4, задача сборки закончилась. Затем — пароль root, заданный при заказе.
-  async function waitFor(name, { timeoutMs = settings.buildTimeout ?? 90 * 60000, everyMs = 15000, reportMs = 5 * 60000, progress = null, shouldStop = null } = {}) {
+  async function waitFor(name, { timeoutMs = settings.buildTimeout ?? 90 * 60000, everyMs = 15000, reportMs = 5 * 60000, progress = null, shouldStop = null, onFound } = {}) {
+    let seen;
     const started = now();
     const deadline = started + timeoutMs;
     let reported = started;
@@ -252,6 +254,11 @@ function createAeza({ settings, fetch = globalThis.fetch, now = () => Date.now()
       // отмена ожидания (cancel.js): бросает CancelledError
       shouldStop?.();
       const found = (await servers()).find((s) => s.name === name);
+      if (found && !seen) {
+        seen = found.id;
+        onFound?.(found);
+      }
+      if (found && found.id !== seen) throw Object.assign(new AezaError('Изменился ID заказанного VPS'), { unconfirmed: true });
       if (found?.ip && found.status === 'active' && !['queued', 'running', 'wait_child'].includes(found.task)) {
         const password = pending.get(name);
         if (password) {
@@ -277,9 +284,10 @@ function createAeza({ settings, fetch = globalThis.fetch, now = () => Date.now()
     }
   }
 
-  async function remove(id, { allow = null } = {}) {
+  async function remove(id, { allow = null, expectedName, guard } = {}) {
     const target = await server(id);
     if (!target) return false;
+    if ((expectedName && target.name !== expectedName) || (guard && !await guard(target))) throw new AezaError('Защита VPS от удаления');
     if (!target.ours && String(allow) !== target.id) throw new AezaError(`Сервер ${target.name || target.id} не создан диспетчером — удалять его он не будет`);
     await call('DELETE', `/services/${target.id}`);
     return true;

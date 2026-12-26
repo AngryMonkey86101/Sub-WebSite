@@ -93,7 +93,7 @@ const noWait = async () => {};
 
 test('Zomro: настройки диспетчера — тариф, дата-центр и образ по умолчанию', () => {
   const config = loadConfig({ PORTAL_HOST: 'm2pr7x.duckdns.org', ZOMRO_USER: USER, ZOMRO_PASSWORD: PASSWORD });
-  assert.deepEqual(config.zomro, { url: 'https://api.zomro.com/', user: USER, password: PASSWORD, pricelist: '7864', datacenter: '17', os: '', buildTimeout: 90 * 60000, sshTimeout: 20 * 60000, balance: { min: 3, remindHours: 12 } });
+  assert.deepEqual(config.zomro, { url: 'https://api.zomro.com/', billingOffset: '+02:00', user: USER, password: PASSWORD, pricelist: '7864', datacenter: '17', os: '', buildTimeout: 90 * 60000, sshTimeout: 20 * 60000, balance: { min: 3, remindHours: 12 } });
   const slow = loadConfig({ PORTAL_HOST: 'm2pr7x.duckdns.org', ZOMRO_USER: USER, ZOMRO_PASSWORD: PASSWORD, ZOMRO_BUILD_MIN: '180', ZOMRO_SSH_MIN: '30' }).zomro;
   assert.equal(slow.buildTimeout, 180 * 60000);
   assert.equal(slow.sshTimeout, 30 * 60000);
@@ -401,6 +401,9 @@ test('уборка переносит только просроченный те
   s.name = name;
   await sweep();
   assert.deepEqual(deleted, [s.id]);
+  assert.equal(orders.queue().length, 1, 'после запроса ждём фактического удаления');
+  servers.pop();
+  await sweep();
   assert.deepEqual(orders.list(), []);
 });
 

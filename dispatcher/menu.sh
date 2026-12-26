@@ -371,6 +371,7 @@ ask_value() {
 
 apply_schedule() {
   if migration_running; then printf '\n%sИдёт переезд — изменить расписание можно после него%s\n' "$Y" "$R"; return; fi
+  if [ "$1" = ROTATION_DAYS ] || [ "$1" = ROTATION_TIME ]; then set_env ROTATION_INTERVAL_H 0; fi
   set_env "$1" "$2"
   compose up -d >/dev/null 2>&1 || { printf '%sДиспетчер не перезапустился%s\n' "$RD" "$R"; return; }
   printf '\n%s✓ Сохранено.%s\n\n' "$G" "$R"
@@ -380,6 +381,7 @@ apply_schedule() {
 screen_time() {
   header 'Время переезда'
   cli schedule
+  if [ "$(setting ROTATION_INTERVAL_H)" = 20 ]; then printf 'Сохранение времени вернёт календарное расписание.\n'; fi
   local value
   value=$(ask_value 'Новое время по Москве, ЧЧ:ММ (например 04:00; пусто — назад):' '^([01][0-9]|2[0-3]):[0-5][0-9]$') || return
   apply_schedule ROTATION_TIME "$value"
@@ -390,7 +392,14 @@ screen_period() {
   header 'Период переезда'
   cli schedule
   local value
-  value=$(ask_value 'Менять сервер раз в столько дней, 1–30 (пусто — назад):' '^([1-9]|[12][0-9]|30)$') || return
+  printf '\n20h — тёплая смена каждые 20 часов. Заказ за 1 ч, до 2 ч на переподключение, 1 ч запаса на удаление.\n'
+  printf 'До двух платных заказов за один переезд. Если время заказа прошло, подготовка может начаться сразу.\n'
+  value=$(ask_value '20h — тёплая смена, число 1–30 — календарный период в днях (пусто — назад):' '^(20h|[1-9]|[12][0-9]|30)$') || return
+  if [ "$value" = 20h ]; then
+    apply_schedule ROTATION_INTERVAL_H 20
+    pause
+    return
+  fi
   apply_schedule ROTATION_DAYS "$value"
   pause
 }
@@ -563,7 +572,11 @@ screen_rotation() {
   case "${on,,}" in
     0|off|no|false|нет)
       next=1
-      printf '  %s1%s — включить плановую смену (раз в %s дн.)\n' "$B" "$R" "$(setting ROTATION_DAYS | grep . || echo 3)"
+      if [ "$(setting ROTATION_INTERVAL_H)" = 20 ]; then
+        printf '  %s1%s — включить тёплую смену каждые 20 часов\n' "$B" "$R"
+      else
+        printf '  %s1%s — включить плановую смену (раз в %s дн.)\n' "$B" "$R" "$(setting ROTATION_DAYS | grep . || echo 3)"
+      fi
       ;;
     *)
       next=0
@@ -678,6 +691,7 @@ main_menu() {
     printf '  %s14%s — Обновить портал на сервере VPN\n' "$B" "$R"
     printf '  %s15%s — Перезапустить диспетчер\n' "$B" "$R"
     printf '  %s16%s — Журналы последних 10 переездов\n' "$B" "$R"
+    printf '  %s17%s — Расходы на VPS за 30 дней\n' "$B" "$R"
     printf '  %s0%s — Выход\n' "$B" "$R"
     case "$(ask)" in
       1) screen_status ;;
@@ -696,6 +710,7 @@ main_menu() {
       14) screen_portal_update ;;
       15) screen_restart ;;
       16) screen_migration_logs ;;
+      17) header 'Расходы на VPS'; cli costs; pause ;;
       0) clear 2>/dev/null || true; exit 0 ;;
       *) ;;
     esac

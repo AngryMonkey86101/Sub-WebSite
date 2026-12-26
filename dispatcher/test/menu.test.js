@@ -191,6 +191,18 @@ test('menu.sh: переезд сейчас — в фоне, с ходом из �
   assert.ok(!res.calls.some((c) => c.includes('> /data/migrate.log')));
 });
 
+test('menu.sh: режим 20h включается явно, выбор количества дней возвращает календарь', () => {
+  const t = setup('warm20');
+  const enabled = t.run('9\n20h\n\n0\n');
+  assert.equal(enabled.status, 0, enabled.err);
+  assert.match(t.env(), /^ROTATION_INTERVAL_H=20$/m);
+  assert.match(enabled.out, /До двух платных заказов/);
+  t.run('9\n4\n\n0\n');
+  assert.match(t.env(), /^ROTATION_INTERVAL_H=0$/m);
+  assert.match(t.env(), /^ROTATION_DAYS=4$/m);
+  assert.ok(t.run('17\n\n0\n').calls.some(c => c.endsWith('src/cli.js costs')));
+});
+
 test('menu.sh: время и период переезда — проверка ввода, запись в .env, перезапуск', () => {
   const t = setup('schedule');
   let res = t.run('8\n25:00\n4:00\n05:30\n\n0\n');

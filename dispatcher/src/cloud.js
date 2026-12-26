@@ -3,6 +3,7 @@ import { isIPv4 } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createZomro, ZomroError, isZomroBuilding } from './zomro.js';
 import { orderTerms, orderReply, dailyPrice, publicImages } from './zomroForm.js';
+import { expiry } from './billing.js';
 
 // Серверы VPN у Zomro: заказ, ожидание, список, удаление, баланс (docs/PLAN.md, раздел 15, этап 4).
 //
@@ -99,7 +100,7 @@ function parsePrice(raw) {
 }
 
 // Сервер в удобном виде; IP — только IPv4
-function shape(x) {
+function shape(x, offset) {
   return {
     id: String(x.id ?? x.elid ?? ''),
     name: x.servername ?? '',
@@ -111,6 +112,7 @@ function shape(x) {
     pricelist: String(x.pricelist_id ?? x.pricelist ?? ''),
     datacenter: String(x.datacenter ?? ''),
     cost: x.cost ?? null,
+    paidUntil: expiry(x, offset),
     // Исторический образ сервера годится только для диагностики.
     os: typeof x.instances_os === 'string' && x.instances_os ? x.instances_os : null,
     osName: [x.os_distro, x.os_version].filter((v) => typeof v === 'string' && v).join(' '),
@@ -124,7 +126,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
   const zomro = createZomro({ settings, fetch, now, wait, trace });
 
   async function servers(options) {
-    return (await zomro.list('instances', {}, options)).map(shape);
+    return (await zomro.list('instances', {}, options)).map(x => shape(x, settings.billingOffset));
   }
 
   async function server(id) {
@@ -153,7 +155,7 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
     os = (await pickOs({ pricelist, datacenter, current: os, form })).id;
     trace(`Zomro — тариф ${pricelist}, ДЦ ${datacenter}, IPv4 ${ip.field}=${ip.key}, instances_os=${os} (${form.source}), autoprolong=${autoprolong}, цена формы: ${price ? price + ' EUR за день' : 'не указана'}`);
     // Записать намерение на диск только после проверки имени и до платного запроса.
-    beforeSubmit?.(name, { pricelist, datacenter, os }, known);
+    beforeSubmit?.(name, { pricelist, datacenter, os, price }, known);
     let warning;
     try {
       const doc = await zomro.call('instances.order.param', {
@@ -278,9 +280,12 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
 
   // Удалить сервер. Только свои (имя с PREFIX) — или явно разрешённый (allow: id прежнего
   // рабочего сервера, который диспетчер принял под управление).
-  async function remove(id, { allow = null } = {}) {
-    const target = await server(id);
+  async function remove(id, { allow = null, expectedName, guard } = {}) {
+    const matches = (await servers()).filter(s => s.id === String(id));
+    if (matches.length > 1) throw new ZomroError('Неоднозначный ID для удаления VPS');
+    const [target] = matches;
     if (!target) return false;
+    if ((expectedName && target.name !== expectedName) || (guard && !await guard(target))) throw new ZomroError('Защита VPS от удаления');
     if (!target.ours && String(allow) !== target.id) {
       throw new ZomroError(`Сервер ${target.name || target.id} не создан диспетчером — удалять его он не будет`);
     }
@@ -431,7 +436,8 @@ function createCloud({ settings, fetch = globalThis.fetch, now = () => Date.now(
     return out;
   }
 
-  return { provider: 'zomro', servers, server, balance, order, waitFor, remove, removeWhenReady, tariffs, osImages, orderForm, orderFormRaw, pickOs, check, listsOf, fieldsOf: fieldsList };
+  const expenses = () => zomro.list('expense');
+  return { provider: 'zomro', servers, server, expenses, balance, order, waitFor, remove, removeWhenReady, tariffs, osImages, orderForm, orderFormRaw, pickOs, check, listsOf, fieldsOf: fieldsList };
 }
 
 export { createCloud, newPassword, strongPassword, serverName, shape, notReady, parsePrice, PREFIX, ZomroBuildError, ZomroBuildTimeout };

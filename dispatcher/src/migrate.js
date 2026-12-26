@@ -6,6 +6,7 @@ import { serverName, ZomroBuildError } from './cloud.js';
 import { stopper, CancelledError } from './cancel.js';
 import { chooseTariff, MAX_MIGRATION_ORDERS, ZOMRO_BUILD_LIMIT_MS } from './tariffPick.js';
 import { createTariffStats } from './tariffStats.js';
+import { firstDeadline } from './billing.js';
 import { rotationKey } from './plannedRotation.js';
 import { createMigrationLog } from './migrationLog.js';
 import { msk } from './schedule.js';
@@ -241,7 +242,27 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
     }
   }
 
-  const identity = ({ id, name, ip, provider }) => ({ id, name, ip, provider });
+  const identity = ({ id, name, ip, provider, orderedAt, paidUntil }) => ({ id, name, ip, provider, orderedAt, paidUntil });
+
+  async function removeUnused(cloud, provider, target) {
+    const active = state.get('rotation')?.server;
+    const guard = async fresh => {
+      if (active?.provider === provider && active.id === fresh.id) return false;
+      if (!fresh.ip) return true;
+      const portal = await resolves();
+      return portal && portal !== fresh.ip && active?.ip !== fresh.ip && state.get('migration')?.oldIp !== fresh.ip;
+    };
+    if (!await guard(target)) throw new MigrationError('Защита рабочего VPS от удаления');
+    await cloud.removeWhenReady(target.id, { timeoutMs: 5 * MIN, expectedName: target.name, guard });
+    if (cloud.server && await cloud.server(target.id).catch(() => true)) {
+      orders.enqueue({ provider, id: target.id, name: target.name, paidUntil: target.paidUntil, deleteRequestedAt: now() });
+      orders.done(target.name);
+      say(`  Удаление ${target.name} отправлено, служба проверит результат`);
+      return;
+    }
+    orders.done(target.name);
+    say(`↩ Новый сервер ${target.name} у ${NAMES[provider]} удалён`);
+  }
 
   async function preparedServer(expected) {
     const cloud = clouds[expected.provider];
@@ -253,7 +274,8 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
     if (saved.id !== server.id || saved.ip !== server.ip || typeof saved.password !== 'string' || !saved.password) {
       throw new MigrationError('настройки SSH подготовленного VPS не совпадают с данными хостера');
     }
-    return { ...server, provider: expected.provider, password: saved.password };
+    return { ...server, provider: expected.provider, password: saved.password, orderedAt: expected.orderedAt,
+      paidUntil: server.paidUntil ?? expected.paidUntil };
   }
 
   // хостеры этого переезда: по команде — все (или один выбранный), автоматически — только auto
@@ -281,6 +303,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       let ordered = null;
       let submitted = null;
       let confirmedId = null;
+      let purchasedAt;
       try {
         stop();
         const { amount, currency } = await cloud.balance();
@@ -295,12 +318,14 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         }
         // выбранный тариф сейчас заказать нельзя — следующий по цене в том же дата-центре
         let extra = {};
+        let price;
         const { blocked, preferred } = name === 'zomro' ? stats.snapshot(settings) : {};
         for (const [id, until] of blocked ?? []) {
           journal.write(`Zomro — тариф ${id} в ДЦ ${settings.datacenter} исключён до ${msk(until)}`);
         }
         if (typeof cloud.tariffs === 'function' && typeof cloud.check === 'function') {
           const pick = await chooseTariff({ provider: name, cloud, settings, stalled, blocked, preferred });
+          price = pick.tariff?.termPrice;
           if (pick.warning) say(`  ⚠ ${NAMES[name]}: ${pick.warning}`);
           if (name === 'zomro' && pick.os) extra.os = pick.os;
           if (name === 'zomro' && Number.isFinite(pick.tariff?.perDay)) journal.write(`Zomro — цена в каталоге: ${pick.tariff.perDay} EUR за день`);
@@ -325,7 +350,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         if (stalled && (!extra.pricelist || extra.pricelist === stalled)) throw new MigrationError('Другой тариф Zomro не найден');
         if (blocked?.has(extra.pricelist ?? settings.pricelist)) throw new MigrationError('Тариф Zomro временно исключён после ошибки сборки');
         stop();
-        const tracking = { until: now() + timeoutMs + settings.sshTimeout + 2 * HOUR, purpose: 'migration', provider: name };
+        const tracking = { until: now() + timeoutMs + settings.sshTimeout + 2 * HOUR, purpose: 'migration', provider: name, price, purchasedAt: now() };
         if (planned && name !== 'zomro') {
           // Запись переживёт обрыв сразу после принятия заказа хостером.
           orders.track(wanted, tracking);
@@ -338,6 +363,9 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         journal.write(`Заказ ${count}/${MAX_MIGRATION_ORDERS} ${wanted} — ${NAMES[name]}, тариф ${tariff}, дата-центр ${settings.datacenter ?? 'по тарифу'}`);
         ordered = await cloud.order({ name: wanted, ...extra }, (orderName, terms) => {
           stop();
+          tracking.purchasedAt = now();
+          purchasedAt = tracking.purchasedAt;
+          tracking.price = terms?.price ?? tracking.price;
           orders.reserve(orderName, { ...tracking, ...terms });
           submitted = orderName;
         });
@@ -355,7 +383,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           shouldStop: stop,
           expected: ordered.expected,
           onFound: (s) => {
-            orders.track(ordered.name, { ...tracking, id: s.id });
+            orders.found({ ...s, provider: name, name: ordered.name }, tracking);
             confirmedId = s.id;
             say(`  ${NAMES[name]}: ${ordered.name} появился в списке, id ${s.id}, состояние: ${s.status ?? '?'}`);
           },
@@ -364,8 +392,11 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
             say(`  … собирается ${minutes} мин, состояние: ${status}`);
           }
         });
-        const server = { ...built, password: ordered.password, provider: name };
+        const server = { ...built, password: ordered.password, provider: name, orderedAt: tracking.purchasedAt };
+        if (!confirmedId) orders.found(server, tracking);
         if (name === 'zomro') {
+          const end = firstDeadline(server, server.orderedAt);
+          journal.write(`Zomro VPS ${server.id} — ${server.paidUntil ? 'оплачен до ' + msk(server.paidUntil) : 'срок оплаты не получен'}; предел для планирования ${msk(end)}`);
           const duration = Math.max(0, now() - buildStarted);
           server.zomroTariff = { datacenter: settings.datacenter, pricelist: tariff, configured: settings.pricelist };
           saveStats(() => stats.built(server.zomroTariff, duration));
@@ -416,7 +447,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           }
           // Zomro обычно запрещает удаление во время сборки. Сначала сохраняем
           // очередь по id, затем освобождаем запись заказа и только потом платим.
-          orders.enqueue({ provider: name, id: vps.id, name: vps.name });
+          orders.enqueue({ provider: name, id: vps.id, name: vps.name, paidUntil: firstDeadline(vps, purchasedAt) });
           orders.done(vps.name);
           say(`  ${vps.name} (id ${vps.id}, тариф ${vps.pricelist}) — в очереди на удаление`);
           const failed = saveStats(() => stats.failed(vps));
@@ -430,9 +461,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           const target = (await cloud.servers().catch(() => [])).find((x) => x.name === ordered.name && (!confirmedId || x.id === confirmedId));
           if (target) {
             try {
-              await cloud.removeWhenReady(target.id, { timeoutMs: 5 * MIN });
-              orders.done(ordered.name);
-              say(`  заказ ${ordered.name} у ${NAMES[name]} удалён`);
+              await removeUnused(cloud, name, target);
             } catch (e) {
               say(`  заказ ${ordered.name} удалю позже (учёт заказов): ${e.message}`);
             }
@@ -481,14 +510,15 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       if (latest) journal.write(`Бэкап — ${basename(latest.file)}, ${latest.size} байт`);
       if (!latest && !finishPlanned) throw new MigrationError('На диспетчере нет ни одного бэкапа — переезжать не с чего');
       const oldIp = await resolves();
+      if (oldIp) state.set('migration', { ...state.get('migration'), oldIp });
       let oldServer = null;
       for (const name of providerList()) {
         if (oldServer || !oldIp) break;
-        const found = (await clouds[name].servers().catch((err) => {
+        const matches = (await clouds[name].servers().catch((err) => {
           journal.write(`${NAMES[name]} — не удалось получить список VPS: ${err.message}`);
           return [];
-        })).find((x) => x.ip === oldIp);
-        if (found) oldServer = { ...found, provider: name };
+        })).filter((x) => x.ip === oldIp);
+        if (matches.length === 1) oldServer = { ...matches[0], provider: name };
       }
       const probe = await monitor.probeServer();
       if (planned && (!oldIp || !probe.ok || probe.ip !== oldIp || (finishPlanned && job.oldIp !== oldIp))) {
@@ -512,7 +542,8 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         say('✓ Новый сервер подготовлен: AmneziaWG с прежними ключами');
         if (planned) {
           const expiresAt = Math.max(now(), job.at) + 2 * HOUR;
-          orders.track(server.name, { until: expiresAt, purpose: 'migration', provider: server.provider, id: server.id });
+          orders.track(server.name, { until: expiresAt, purpose: 'migration', provider: server.provider, id: server.id,
+            purchasedAt: server.orderedAt, paidUntil: server.paidUntil });
           phase('prepared');
           savePlan({ phase: 'prepared', server: identity(server), zomroTariff: server.zomroTariff, oldIp, expiresAt });
           await notify(`✓ VPS ${server.name} подготовлен к плановой смене на ${msk(job.at)}. До переключения портал остаётся на старом VPS.`);
@@ -558,7 +589,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       } catch (err) {
         // имена DuckDNS переносятся на шаге 7/7: упало там — они, может быть, уже на новом (DNS
         // ещё может отдавать старый IP). Тогда не откатывать: старый портал проснулся бы вторым ботом
-        if (finishPlanned) {
+        if (finishPlanned || config.rotation.intervalHours) {
           // При обрыве SSH удалённая команда могла продолжиться. Без подтверждённой
           // остановки до шага смены имён сохраняем оба VPS для проверки.
           namesMoved = restoreStarted && (!/код 1\b[\s\S]*Остановка на шаге «[1-6]\/7\b/.test(err.message) || (await resolves()) !== oldIp);
@@ -568,29 +599,30 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         throw err;
       }
       namesMoved = true;
+      const switchedAt = now();
       // новый сервер — рабочий: из учёта брошенных заказов его вычеркнуть
       orders.done(server.name);
 
       // 5. проверка из РФ
       phase('verify');
       const names = /^DNS_NAMES ([\w.-]+) ([\w.-]+)\r?$/m.exec(restored);
-      if (finishPlanned && names?.[1] !== config.portalHost) throw new MigrationError('не удалось подтвердить имена портала и VPN после восстановления');
+      if (names?.[1] !== config.portalHost || !names?.[2]) throw new MigrationError('не удалось подтвердить имена портала и VPN после восстановления');
       const verifyDeadline = now() + 15 * MIN;
       let seen = null;
       let reachable = false;
       for (;;) {
         seen = await monitor.probeServer();
-        const vpnIp = finishPlanned && seen.ok && seen.ip === server.ip ? await resolves(names[2]) : null;
-        journal.write(`Проверка из РФ — ${config.portalHost} → ${seen.ip ?? '?'}, ${seen.ok ? 'портал отвечает' : seen.reason ?? 'нет ответа'}${finishPlanned ? `, ${names[2]} → ${vpnIp ?? '?'}` : ''}, ожидается ${server.ip}`);
-        reachable = seen.ok && seen.ip === server.ip && (!finishPlanned || vpnIp === server.ip);
+        const vpnIp = seen.ok && seen.ip === server.ip ? await resolves(names[2]) : null;
+        journal.write(`Проверка из РФ — ${config.portalHost} → ${seen.ip ?? '?'}, ${seen.ok ? 'портал отвечает' : seen.reason ?? 'нет ответа'}, ${names[2]} → ${vpnIp ?? '?'}, ожидается ${server.ip}`);
+        reachable = seen.ok && seen.ip === server.ip && vpnIp === server.ip;
         if (reachable || now() >= verifyDeadline) break;
         await wait(30000);
       }
-      if (finishPlanned && !reachable) throw new MigrationError('портал и имя VPN не подтвердили переход на новый VPS из РФ');
+      if (!reachable) throw new MigrationError('портал и имя VPN не подтвердили переход на новый VPS из РФ');
       say(reachable ? `✓ Из РФ: ${config.portalHost} → ${server.ip}, портал отвечает` : `⚠️ Из РФ новый сервер пока не виден: ${seen.reason ?? `имя ведёт на ${seen.ip}`}`);
       await backups.trustHost();
       const pulled = await backups.pull();
-      if (finishPlanned && !pulled.ok) throw new MigrationError(`не получен бэкап с нового VPS: ${pulled.error}`);
+      if (!pulled.ok) throw new MigrationError(`не получен бэкап с нового VPS: ${pulled.error}`);
       say(pulled.ok ? '✓ Бэкап с нового сервера получен' : `⚠️ Бэкап с нового сервера не получен: ${pulled.error}`);
       // ключ диспетчера у root больше не нужен
       await rootSshRetry(server, `sed -i '/${MARK}/d' /root/.ssh/authorized_keys`, { timeoutMs: MIN });
@@ -599,13 +631,21 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       let oldNote = '';
       if (oldServer && (oldServer.provider !== server.provider || oldServer.id !== server.id)) {
         if (oldServer.ours) {
-          orders.track(oldServer.name, { until: now() + config.migration.keepOldHours * HOUR, purpose: 'old', provider: oldServer.provider, id: oldServer.id });
-          oldNote = `Старый сервер ${oldServer.name} удалю через ${config.migration.keepOldHours} ч.`;
+          const current = state.get('rotation')?.server;
+          const same = current?.provider === oldServer.provider && current.id === oldServer.id;
+          const paidUntil = oldServer.provider === 'zomro'
+            ? firstDeadline({ paidUntil: oldServer.paidUntil ?? (same ? current.paidUntil : null) }, same ? current.orderedAt : null) : null;
+          const normal = now() + config.migration.keepOldHours * HOUR;
+          const until = config.rotation.intervalHours && paidUntil ? Math.max(now(), Math.min(normal, paidUntil - HOUR)) : normal;
+          orders.track(oldServer.name, { until, purpose: 'old', provider: oldServer.provider, id: oldServer.id,
+            paidUntil, replacement: { ...identity(server), vpnHost: names[2] } });
+          oldNote = config.rotation.intervalHours ? `Удаление ${oldServer.name} с ${msk(until)}. ${paidUntil ? 'Предел оплаты ' + msk(paidUntil) : 'Срок оплаты неизвестен, проверьте продление.'}`
+            : `Старый сервер ${oldServer.name} удалю через ${config.migration.keepOldHours} ч.`;
         } else {
           oldNote = `Старый сервер ${oldServer.name || oldServer.id} (id ${oldServer.id}) создан не диспетчером — удалите его сами: в кабинете Zomro или командой remove ${oldServer.id} --yes --foreign.`;
         }
       }
-      state.set('rotation', { lastAt: now(), server: identity(server), previous: oldServer ? identity(oldServer) : null });
+      state.set('rotation', { lastAt: now(), switchedAt, vpnHost: names[2], server: identity(server), previous: oldServer ? identity(oldServer) : null });
       phase('done', { finishedAt: now() });
       if (finishPlanned) savePlan({ phase: 'done' });
       const tariff = finishPlanned ? job.zomroTariff : server.zomroTariff;
@@ -620,7 +660,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       if (planned && !job) throw err;
       const message = journal.redact(err.message);
       say(`✗ ${message}`);
-      state.set('migration', { ...(state.get('migration') ?? {}), phase: 'failed', error: message, updatedAt: now() });
+      state.set('migration', { ...(state.get('migration') ?? {}), phase: 'failed', error: message, updatedAt: now(), needsCheck: namesMoved });
       if (namesMoved) {
         if (server) orders.done(server.name);
         if (finishPlanned) savePlan({ phase: 'needs-check', error: message });
@@ -655,9 +695,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       const target = server;
       if (target) {
         try {
-          await clouds[target.provider].removeWhenReady(target.id, { timeoutMs: 5 * MIN });
-          if (target.name) orders.done(target.name);
-          say(`↩ Новый сервер ${target.name} удалён`);
+          await removeUnused(clouds[target.provider], target.provider, target);
         } catch (e) {
           say(`  новый сервер удалю позже (учёт заказов): ${e.message}`);
         }

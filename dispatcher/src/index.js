@@ -32,9 +32,9 @@ if (d.keys.created.length) {
   await d.notify(`${restarted}Диспетчер запущен: проверяю ${config.portalHost} из РФ, бэкап — раз в ${Math.round(config.backupInterval / 60000)} мин. ${d.emergency.describe()}.`);
 }
 
-// очередь на удаление и брошенные заказы — раз в 10 минут: сервер стоит денег, пока не удалён
-const SWEEP_EVERY = 10 * 60 * 1000;
-let lastSweep = 0;
+const maintain = () => d.maintenance.tick().catch(err => console.error('Уборка заказов:', err.message));
+await maintain();
+setInterval(maintain, 60000);
 let busy = false;
 async function cycle() {
   if (busy) return;
@@ -65,16 +65,6 @@ async function cycle() {
     if (!d.planned.needsAttention()) await d.emergency.tick(result);
   } catch (err) {
     console.error('Ошибка цикла:', err?.message);
-  }
-  // очередь на удаление и брошенные заказы (orders.js)
-  if (d.cloud && Date.now() - lastSweep >= SWEEP_EVERY) {
-    lastSweep = Date.now();
-    try {
-      hang.cycle.step('уборка заказов');
-      await d.orders.sweep({ clouds: d.clouds, notify: d.notify, protects: d.planned.protects });
-    } catch (err) {
-      console.error('Уборка заказов:', err?.message);
-    }
   }
   // баланс Zomro: сам решает, пора ли проверять (раз в час) и напоминать (balance.js)
   try {

@@ -86,6 +86,10 @@ function loadConfig(env = process.env) {
   if (!/^[\w./-]{1,100}$/.test(repoRef)) throw new ConfigError('REPO_REF: ветка или тег');
   const rotationAt = env.ROTATION_TIME?.trim() || '04:00';
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(rotationAt)) throw new ConfigError('ROTATION_TIME: время по Москве, например 04:00');
+  const intervalHours = number('ROTATION_INTERVAL_H', 0, { min: 0, max: 20 });
+  if (![0, 20].includes(intervalHours)) throw new ConfigError('ROTATION_INTERVAL_H: 20 (тёплая смена) или 0 (календарь)');
+  const billingOffset = env.ZOMRO_BILLING_OFFSET?.trim() || '+02:00';
+  if (!/^[+-](?:0\d|1[0-3]):[0-5]\d$/.test(billingOffset)) throw new ConfigError('ZOMRO_BILLING_OFFSET: например +02:00');
 
   return {
     portalHost,
@@ -95,14 +99,15 @@ function loadConfig(env = process.env) {
     migration: {
       repoUrl: repoUrl,
       repoRef: repoRef,
-      keepOldHours: number('MIGRATE_KEEP_OLD_H', 2, { min: 0, max: 72 })
+      keepOldHours: intervalHours ? 2 : number('MIGRATE_KEEP_OLD_H', 2, { min: 0, max: 72 })
     },
     rotation: {
       // плановая смена по расписанию; 0 — выключена: сервер работает, пока его не заблокируют
       enabled: flag('ROTATION_ENABLED', true),
+      intervalHours,
       everyDays: number('ROTATION_DAYS', 3, { min: 1, max: 30 }),
       at: rotationAt,
-      overlapHours: number('ROTATION_OVERLAP_H', 20, { min: 1, max: 72 })
+      overlapHours: intervalHours ? 1 : number('ROTATION_OVERLAP_H', 20, { min: 1, max: 72 })
     },
     // аварийный переезд: сервер недоступен из РФ EMERGENCY_AFTER_MIN минут подряд (а свой интернет
     // есть) — диспетчер сам переезжает к хостерам в режиме auto (Aeza «по запросу» не трогает).
@@ -157,6 +162,7 @@ function loadConfig(env = process.env) {
     zomro: zomroUser
       ? {
           url: env.ZOMRO_API_URL?.trim() || 'https://api.zomro.com/',
+          billingOffset,
           user: zomroUser,
           password: zomroPassword,
           pricelist: zomroId('ZOMRO_PRICELIST', '7864', /^\d{1,9}$/),
