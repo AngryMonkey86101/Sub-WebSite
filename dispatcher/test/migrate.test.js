@@ -14,7 +14,8 @@ import { createMigrationLog } from '../src/migrationLog.js';
 import { createTariffStats } from '../src/tariffStats.js';
 import { createCloud } from '../src/cloud.js';
 import { createCancel } from '../src/cancel.js';
-import { rotationKey } from '../src/plannedRotation.js';
+import { createPlannedRotation, rotationKey } from '../src/plannedRotation.js';
+import { createEmergency } from '../src/emergency.js';
 import { run as realRun } from '../src/run.js';
 import { createTar } from '../../server/src/tar.js';
 
@@ -153,7 +154,12 @@ const uploads = (log) => log.root.filter((c) => /cat > \/root\/family-vpn-migrat
 
 async function scheduled(name, options = {}) {
   const w = await world(name, { ...options, fakeAge: true, oldOurs: true });
-  const at = w.now() + 20 * 3600000;
+  if (options.warm) {
+    w.config.rotation.intervalHours = 20;
+    w.config.rotation.overlapHours = 1;
+    w.config.emergency.afterMin = 15;
+  }
+  const at = w.now() + w.config.rotation.overlapHours * 3600000;
   const anchor = w.now();
   w.state.set('startedAt', anchor);
   w.plannedState.set('job', { at, anchor, key: rotationKey(w.config, w.state), phase: 'preparing' });
@@ -237,6 +243,99 @@ test('переезд: при неизвестном результате пов�
   const rejected = await world('order-refused', { fakeAge: true, failAt: 'rejected' });
   await assert.rejects(rejected.createWorker().migrate(), /нет мест/);
   assert.deepEqual(rejected.orders.list(), []);
+});
+
+// 26.12: после подготовки из РФ пропал старый портал. В 17:59, за 20 минут
+// до смены, отдельный аварийный заказ занял диспетчер до 18:21.
+test('20h: при аварии до слота переключает готовый VPS через него же, без второго заказа', async () => {
+  const w = await scheduled('outage-prepared', { freeze: 'proxy', warm: true });
+  const planned = w.plannedState.get('job');
+  await w.wait(w.at - 20 * 60000 - w.now());
+  const down = { status: 'down', since: w.now() - 15 * 60000, ip: OLD_IP };
+  w.state.set('monitor', down);
+  let probes = 0, finished, bought = 0;
+  const monitor = { selfOnline: async () => true, probeServer: async () => ++probes === 1
+    ? { ok: false, ip: OLD_IP, reason: 'таймаут' } : { ok: true, ip: NEW_IP } };
+  const common = { config: w.config, state: w.state, now: w.now, notify: async () => {} };
+  const scheduler = createPlannedRotation({ ...common, storage: w.plannedState, orders: w.orders,
+    start: args => { finished = w.createWorker({ monitor }).migrate({ automatic: true, planned: args }); return finished; } });
+  const emergency = createEmergency({ ...common, start: () => { bought++; } });
+  if (!await scheduler.tick(down)) await emergency.tick(down);
+  assert.equal(bought, 0);
+  assert.equal((await finished).ok, true);
+  assert.ok(w.now() < w.at);
+  assert.equal(w.log.orders.length, 1);
+  assert.equal(w.log.freezes.length, 2);
+  assert.match(w.log.freezes[1].proxy, /HostKeyAlias=nomad-zomro-7300001/);
+  assert.match(w.log.freezes[1].proxy, /StrictHostKeyChecking=yes/);
+  assert.equal(w.plannedState.get('job').phase, 'done');
+  assert.equal(w.state.get('rotation').server.id, planned.server.id);
+  assert.equal(w.state.get('migration').orderNumber, 1);
+  assert.equal(w.state.get('emergency').outage, down.since);
+  assert.equal((await emergency.tick(down)).action, 'retry-later');
+  assert.match(history(w), /досрочный по расписанию[\s\S]*без нового заказа[\s\S]*через новый сервер/);
+  assert.deepEqual(uploads(w.log).at(-3)[1], w.plainFinal);
+});
+
+test('готовый VPS: блокирует отдельную аварийную покупку, при восстановлении связи до срока ждёт план', async () => {
+  const w = await scheduled('outage-recovered', { warm: true });
+  assert.equal((await w.createWorker().migrate({ automatic: true })).ok, false);
+  const since = w.now() - 15 * 60000;
+  w.state.set('monitor', { status: 'down', since });
+  w.plannedState.set('job', { ...w.plannedState.get('job'), phase: 'finishing', outageSince: since });
+  const r = await w.createWorker().migrate({ automatic: true, planned: { stage: 'finish', at: w.at } });
+  assert.equal(r.prepared, true);
+  assert.equal(w.plannedState.get('job').phase, 'prepared');
+  assert.equal(w.log.freezes.length, 0);
+  assert.equal((await w.finish()).ok, true);
+  assert.equal(w.log.orders.length, 1);
+});
+
+test('готовый VPS: нет связи диспетчера — ждёт, смена IP до заморозки — оба VPS сохранены', async () => {
+  const w = await scheduled('outage-wrong-ip', { warm: true });
+  await w.wait(w.at - w.now());
+  const finish = async (probe, online) => {
+    w.plannedState.set('job', { ...w.plannedState.get('job'), phase: 'finishing' });
+    const monitor = { selfOnline: async () => online, probeServer: async () => probe };
+    return w.createWorker({ monitor }).migrate({ automatic: true, planned: { stage: 'finish', at: w.at } });
+  };
+  assert.equal((await finish({ ip: OLD_IP, ok: false }, false)).prepared, true);
+  assert.equal((await finish({ ip: null, ok: false }, true)).prepared, true);
+  await assert.rejects(finish({ ip: NEW_IP, ok: false }, true), /адрес исходного портала/);
+  assert.equal(w.plannedState.get('job').phase, 'needs-check');
+  assert.deepEqual(w.log.freezes, []);
+  assert.deepEqual(w.log.removed, []);
+  assert.equal(w.log.orders.length, 1);
+});
+
+test('SSH нового VPS: ключ закрепляется за ID, конфликт прекращает попытки без сброса доверия', async () => {
+  const w = await world('different-host-key', { fakeAge: true, ssh: script => /cloud-init/.test(script)
+    ? { code: 255, stdout: Buffer.alloc(0), stderr: 'Host key verification failed.' } : undefined });
+  await assert.rejects(w.migration.migrate(), /проверка ключа SSH не пройдена/);
+  assert.equal(w.log.root.length, 1);
+  assert.ok(w.log.root[0].args.includes('HostKeyAlias=nomad-zomro-7300001'));
+  assert.ok(w.log.root[0].args.includes('StrictHostKeyChecking=accept-new'));
+  assert.equal(w.log.freezes.length, 0);
+  assert.equal(w.log.orders.length, 1);
+});
+
+test('при блокировке из РФ не подменяет финальный архив часовым и сохраняет старую привязку SSH подготовленного VPS', async () => {
+  const w = await scheduled('outage-no-final', { warm: true, freeze: 'none' });
+  const job = w.plannedState.get('job');
+  const file = join(w.dataDir, 'servers', `${job.server.name}.json`);
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  delete saved.sshById; // VPS подготовлен предыдущей версией диспетчера.
+  writeFileSync(file, JSON.stringify(saved));
+  await w.wait(w.at - w.now());
+  w.plannedState.set('job', { ...job, phase: 'finishing', outageSince: w.at - 60000 });
+  const monitor = { selfOnline: async () => true, probeServer: async () => ({ ok: false, ip: OLD_IP }) };
+  await assert.rejects(w.createWorker({ monitor }).migrate({ automatic: true, planned: { stage: 'finish', at: w.at } }), /финальный бэкап/);
+  assert.equal(w.log.freezes.length, 2);
+  assert.match(w.log.freezes[1].proxy, /StrictHostKeyChecking=yes/);
+  assert.doesNotMatch(w.log.freezes[1].proxy, /HostKeyAlias/);
+  assert.ok(!w.log.root.some(c => c.script.includes('restore.sh --finish')));
+  assert.equal(w.log.unfreezes.length, 1);
+  assert.equal(w.log.orders.length, 1);
 });
 
 test('расписание: сбой финального архива приводит к разморозке, переключение не запускается', async () => {

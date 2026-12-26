@@ -105,6 +105,32 @@ test('планировщик: заказывает с начала окна, п�
   completed();
 });
 
+test('готовый VPS имеет приоритет при аварии и ждёт окончания порога до срока смены', async t => {
+  const w = setup(t, { ROTATION_INTERVAL_H: '20', EMERGENCY_AFTER_MIN: '15' });
+  w.setTime(w.orderAt);
+  await w.scheduler.tick(UP);
+  await setImmediate();
+  const job = { ...w.storage.get('job'), phase: 'prepared', server: CANDIDATE, expiresAt: w.next + 2 * HOUR };
+  w.storage.set('job', job);
+  const down = { status: 'down', since: w.orderAt + 5 * 60000 };
+  w.setTime(down.since + 15 * 60000 - 1);
+  assert.equal(await w.scheduler.tick(down), true);
+  w.setTime(w.now() + 1);
+  assert.equal(await w.scheduler.tick({ status: 'self-offline' }), true);
+  const noEmergency = w.newScheduler({ ...w.config, emergency: { ...w.config.emergency, enabled: false } });
+  assert.equal(await noEmergency.tick(down), true);
+  assert.equal(w.calls.length, 1);
+  assert.equal(await w.scheduler.tick(down), true);
+  assert.equal(w.storage.get('job').outageSince, down.since);
+  assert.deepEqual(w.calls.at(-1), { stage: 'finish', at: w.next });
+  w.storage.set('job', job);
+  w.setTime(w.next);
+  assert.equal(await noEmergency.tick({ status: 'self-offline' }), true);
+  assert.equal(w.calls.length, 2);
+  assert.equal(await noEmergency.tick({ status: 'down', since: w.next }), true);
+  assert.deepEqual(w.calls[2], { stage: 'finish', at: w.next }, 'в срок достаточно рабочего интернета диспетчера');
+});
+
 test('планировщик: учитывает существующий переезд, выключатель и режим хостера', async (t) => {
   const w = setup(t);
   const lock = join(w.dataDir, 'migration.lock');

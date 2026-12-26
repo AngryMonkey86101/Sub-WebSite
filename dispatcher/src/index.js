@@ -59,10 +59,11 @@ async function cycle() {
       if (d.planned.status()?.phase !== 'finishing') await d.backups.tick();
     }
     hang.cycle.step('плановая смена');
-    await d.planned.tick(result);
-    // Если перенос мог прерваться после заморозки, сначала нужно определить рабочий VPS.
+    const handled = await d.planned.tick(result);
+    // У подготовленного VPS приоритет и при аварии, в том числе до
+    // появления замка в дочернем процессе, который завершает переезд.
     hang.cycle.step('аварийный переезд');
-    if (!d.planned.needsAttention()) await d.emergency.tick(result);
+    if (!handled) await d.emergency.tick(result);
   } catch (err) {
     console.error('Ошибка цикла:', err?.message);
   }

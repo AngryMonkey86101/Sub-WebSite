@@ -7,7 +7,7 @@ import { stopper, CancelledError } from './cancel.js';
 import { chooseTariff, MAX_MIGRATION_ORDERS, ZOMRO_BUILD_LIMIT_MS } from './tariffPick.js';
 import { createTariffStats } from './tariffStats.js';
 import { firstDeadline } from './billing.js';
-import { rotationKey } from './plannedRotation.js';
+import { earlyFinishDue, rotationKey } from './plannedRotation.js';
 import { createMigrationLog } from './migrationLog.js';
 import { msk } from './schedule.js';
 
@@ -100,11 +100,23 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
   }
 
   // --- новый сервер: root по паролю, заданному при заказе ---
+  // Хостер может перевыдать тот же IP другому VPS. Ключ закрепляем за
+  // экземпляром, а не за адресом. Ранее подготовленные VPS проверяем по IP.
+  function hostOptions(server) {
+    const options = [`StrictHostKeyChecking=${server.sshPinned ? 'yes' : 'accept-new'}`, `UserKnownHostsFile=${knownRoot}`];
+    if (server.sshById) {
+      if (!/^(zomro|aeza)$/.test(server.provider) || !server.id || !/^[a-z0-9_-]+$/i.test(server.id)) {
+        throw new MigrationError('Неверный идентификатор VPS для проверки SSH');
+      }
+      options.push(`HostKeyAlias=nomad-${server.provider}-${server.id}`);
+    }
+    return options.flatMap(option => ['-o', option]);
+  }
+
   function rootSsh(server, script, { input = null, timeoutMs = 10 * MIN, what = 'удаление временного ключа диспетчера' } = {}) {
     return journal.ssh(what, server, (onLine) => run('sshpass', [
       '-e', 'ssh', '-F', '/dev/null',
-      '-o', 'StrictHostKeyChecking=accept-new',
-      '-o', `UserKnownHostsFile=${knownRoot}`,
+      ...hostOptions(server),
       '-o', 'PubkeyAuthentication=no',
       '-o', 'ConnectTimeout=20',
       '-o', 'ServerAliveInterval=15',
@@ -150,7 +162,14 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
     const check = 'if command -v cloud-init >/dev/null 2>&1; then timeout 900 cloud-init status --wait >/dev/null 2>&1 || true; fi; uptime';
     for (;;) {
       const res = await rootSsh(server, check, { timeoutMs: 16 * MIN, what: 'проверка готовности SSH' });
-      if (res.code === 0) return;
+      if (res.code === 0) {
+        server.sshPinned = true;
+        return;
+      }
+      if (res.code === 7 || /Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(String(res.stderr))) {
+        journal.failed();
+        throw new MigrationError(`VPS ${server.id} (${server.ip}): проверка ключа SSH не пройдена. Ключ автоматически не заменяю`);
+      }
       if (now() >= deadline) {
         journal.failed();
         throw new MigrationError(`на новом сервере ${server.ip} SSH так и не заработал (${res.timedOut ? 'не уложилось во время' : why(res)})`);
@@ -179,7 +198,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
   // До старого сервера через новый: ключ диспетчера, который на время переезда лежит у root
   // нового сервера. Сама команда на старом — та же, что напрямую (dispatcher-command.sh).
   const viaNew = (server) =>
-    `ssh -F /dev/null -i ${keys.sshFile} -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=${knownRoot} -o ConnectTimeout=20 -W %h:%p root@${server.ip}`;
+    `ssh -F /dev/null -i ${keys.sshFile} -o BatchMode=yes -o IdentitiesOnly=yes ${hostOptions(server).join(' ')} -o ConnectTimeout=20 -W %h:%p root@${server.ip}`;
 
   // Бэкап и сертификаты — перешифровать разовым ключом: на сервер уходит он, а не ключ диспетчера
   async function reseal(files) {
@@ -230,7 +249,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
   function saveServer(server) {
     const servers = join(config.dataDir, 'servers');
     mkdirSync(servers, { recursive: true, mode: 0o700 });
-    writeFileSync(join(servers, `${server.name}.json`), `${JSON.stringify({ id: server.id, name: server.name, ip: server.ip, password: server.password, createdAt: now() })}\n`, { mode: 0o600 });
+    writeFileSync(join(servers, `${server.name}.json`), `${JSON.stringify({ id: server.id, name: server.name, ip: server.ip, password: server.password, sshById: server.sshById, createdAt: now() })}\n`, { mode: 0o600 });
   }
 
   async function resolves(host = config.portalHost) {
@@ -274,7 +293,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
     if (saved.id !== server.id || saved.ip !== server.ip || typeof saved.password !== 'string' || !saved.password) {
       throw new MigrationError('настройки SSH подготовленного VPS не совпадают с данными хостера');
     }
-    return { ...server, provider: expected.provider, password: saved.password, orderedAt: expected.orderedAt,
+    return { ...server, provider: expected.provider, password: saved.password, sshById: saved.sshById === true, sshPinned: true, orderedAt: expected.orderedAt,
       paidUntil: server.paidUntil ?? expected.paidUntil };
   }
 
@@ -392,7 +411,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
             say(`  … собирается ${minutes} мин, состояние: ${status}`);
           }
         });
-        const server = { ...built, password: ordered.password, provider: name, orderedAt: tracking.purchasedAt };
+        const server = { ...built, password: ordered.password, provider: name, orderedAt: tracking.purchasedAt, sshById: true, sshPinned: false };
         if (!confirmedId) orders.found(server, tracking);
         if (name === 'zomro') {
           const end = firstDeadline(server, server.orderedAt);
@@ -492,20 +511,46 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       job = { ...job, ...extra };
       plannedState.set('job', job);
     };
+    const deferFinish = (why) => {
+      say(`Переключение отложено: ${why}. Подготовленный VPS сохранён.`);
+      phase('prepared');
+      savePlan({ phase: 'prepared', outageSince: null });
+      return { ok: true, prepared: true };
+    };
+    const requireOriginalIp = (ip) => {
+      if (ip === job.oldIp) return;
+      const error = 'адрес исходного портала изменился перед заморозкой, проверьте DNS';
+      savePlan({ phase: 'needs-check', error });
+      throw new MigrationError(error);
+    };
     try {
+      // Повторная проверка под замком, если отдельный аварийный процесс
+      // был запущен до того, как служба увидела завершившуюся подготовку.
+      if (automatic && !planned && ['preparing', 'prepared', 'finishing'].includes(plannedState?.get('job')?.phase)) {
+        display('Уже есть плановая смена. Отдельный аварийный заказ пропущен.');
+        return { ok: false };
+      }
       if (planned) {
         const pending = plannedState?.get('job');
         const expected = { prepare: 'preparing', finish: 'finishing' }[planned.stage];
         if (!expected || !config.rotation.enabled || pending?.phase !== expected || pending.at !== planned.at ||
-            pending.key !== rotationKey(config, state) || (finishPlanned && (now() < pending.at || !providerList().includes(pending.server?.provider)))) {
+            pending.key !== rotationKey(config, state) || (finishPlanned && (pending.freezeStarted || !providerList().includes(pending.server?.provider)))) {
           throw new MigrationError('эта плановая смена уже не актуальна');
+        }
+        if (finishPlanned && now() < pending.at) {
+          const outage = state.get('monitor');
+          if (!earlyFinishDue(config, outage, now()) || !pending.outageSince || outage.since !== pending.outageSince) {
+            plannedState.set('job', { ...pending, phase: 'prepared', outageSince: null });
+            return { ok: true, prepared: true };
+          }
+          reason = `досрочный по расписанию (из РФ сервер недоступен ${Math.floor((now() - outage.since) / MIN)} мин)`;
         }
         job = pending;
       }
       const stage = planned ? ` — ${planned.stage === 'prepare' ? 'подготовка' : 'переключение'} на ${msk(planned.at)}` : '';
       const logId = journal.start(`Переезд ${reason}${stage}`, job?.logId);
       if (job) job = { ...job, logId };
-      state.set('migration', { phase: 'start', reason, logId, startedAt: started, updatedAt: now(), error: null, ...(job?.server ? { server: job.server.name, provider: job.server.provider, ip: job.server.ip } : {}) });
+      state.set('migration', { phase: 'start', reason, logId, startedAt: started, updatedAt: now(), error: null, ...(job?.server ? { server: job.server.name, provider: job.server.provider, ip: job.server.ip, orderNumber: job.orderNumber, tariff: job.tariff } : {}) });
       const latest = backups.latest();
       if (latest) journal.write(`Бэкап — ${basename(latest.file)}, ${latest.size} байт`);
       if (!latest && !finishPlanned) throw new MigrationError('На диспетчере нет ни одного бэкапа — переезжать не с чего');
@@ -521,15 +566,31 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         if (matches.length === 1) oldServer = { ...matches[0], provider: name };
       }
       const probe = await monitor.probeServer();
-      if (planned && (!oldIp || !probe.ok || probe.ip !== oldIp || (finishPlanned && job.oldIp !== oldIp))) {
+      if (finishPlanned) {
+        if (!oldIp || !probe.ip) return deferFinish('не удалось подтвердить IP старого портала');
+        requireOriginalIp(oldIp);
+        requireOriginalIp(probe.ip);
+        if (probe.ok && now() < job.at) return deferFinish('портал снова доступен до срока');
+        if (!probe.ok && !(await monitor.selfOnline())) return deferFinish('нет связи у диспетчера');
+      }
+      if (planned && !finishPlanned && (!oldIp || !probe.ok || probe.ip !== oldIp)) {
         throw new MigrationError('исходный сервер недоступен или его адрес изменился — плановая смена остановлена');
       }
       say(`Переезд ${reason}. Сейчас: ${config.portalHost} → ${oldIp ?? '?'}${oldServer ? ` (${oldServer.name || oldServer.id}, ${NAMES[oldServer.provider]})` : ''}, из РФ ${probe.ok ? 'доступен' : `недоступен: ${probe.reason}`}. Хостеры по очереди: ${providerList().map((n) => NAMES[n]).join(' → ')}`);
       if (finishPlanned) {
+        if (!probe.ok && job.outageSince && config.emergency?.enabled) {
+          // Учитываем эту попытку для той же аварии, чтобы сбой finish не
+          // привёл к ещё одной покупке сразу на следующей минуте.
+          const previous = state.get('emergency');
+          const attempts = previous?.outage === job.outageSince ? previous.attempt ?? 0 : 0;
+          state.set('emergency', { outage: job.outageSince, startedAt: now(), attempt: attempts + 1 });
+        }
         server = await preparedServer(job.server);
         if (server.ip === oldIp) throw new MigrationError('подготовленный VPS уже отвечает за имя портала');
         await root(server, 'test -s /home/deploy/family-vpn/.prepared', 'проверка подготовленного VPS', { timeoutMs: MIN });
-        await notify(`🚚 Плановая смена на ${msk(job.at)}: переключаю портал на подготовленный VPS ${server.name}.`);
+        await notify(probe.ok
+          ? `🚚 Плановая смена на ${msk(job.at)}: переключаю портал на подготовленный VPS ${server.name}.`
+          : `🚨 Из РФ портал недоступен. Использую подготовленный VPS ${server.name} без нового заказа. Для переключения нужен финальный бэкап.`);
       } else {
         await notify(`🚚 Переезд ${reason}: заказываю новый сервер (${providerList().map((n) => NAMES[n]).join(', затем ')}). Сообщу, когда он будет готов.`);
         // 1–2. Заказ и подготовка, пока старый сервер работает.
@@ -545,14 +606,19 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           orders.track(server.name, { until: expiresAt, purpose: 'migration', provider: server.provider, id: server.id,
             purchasedAt: server.orderedAt, paidUntil: server.paidUntil });
           phase('prepared');
-          savePlan({ phase: 'prepared', server: identity(server), zomroTariff: server.zomroTariff, oldIp, expiresAt });
+          const { orderNumber, tariff } = state.get('migration');
+          savePlan({ phase: 'prepared', server: identity(server), orderNumber, tariff, zomroTariff: server.zomroTariff, oldIp, expiresAt });
           await notify(`✓ VPS ${server.name} подготовлен к плановой смене на ${msk(job.at)}. До переключения портал остаётся на старом VPS.`);
           return { ok: true, prepared: true };
         }
       }
 
       // 3. заморозка старого — напрямую, иначе через новый сервер
-      if (finishPlanned && (await resolves()) !== oldIp) throw new MigrationError('адрес исходного портала изменился перед заморозкой');
+      if (finishPlanned) {
+        const confirmed = await resolves();
+        if (!confirmed) return deferFinish('не удалось повторно подтвердить IP перед заморозкой');
+        requireOriginalIp(confirmed);
+      }
       phase('freeze');
       if (finishPlanned) savePlan({ freezeStarted: true });
       let final = null;
@@ -573,7 +639,8 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         sealed = await reseal({ 'backup.tar.gz.age': readFileSync(final.backup), 'caddy.tar.gz.age': readFileSync(final.caddy) });
       } else {
         // старый сервер не отвечает ни из РФ, ни из-за рубежа — значит, он мёртв: с последнего бэкапа
-        if (finishPlanned || probe.ok) throw new MigrationError('старый сервер доступен из РФ, но не замораживается — переезд остановлен, чтобы не было двух ботов. Обновите портал на старом сервере');
+        if (finishPlanned) throw new MigrationError('старый сервер не замораживается или не отдал финальный бэкап напрямую и через подготовленный VPS — плановая смена остановлена');
+        if (probe.ok) throw new MigrationError('старый сервер доступен из РФ, но не замораживается — переезд остановлен, чтобы не было двух ботов. Обновите портал на старом сервере');
         say(`⚠️ Старый сервер не отвечает — переезжаю с последнего бэкапа (${latest.file.split('/').at(-1)})`);
         await notify(`⚠️ Старый сервер не отвечает ни из РФ, ни из-за рубежа — переезжаю с последнего бэкапа. Изменения после него (если были) потеряются.`);
         sealed = await reseal({ 'backup.tar.gz.age': readFileSync(latest.file) });
@@ -661,6 +728,10 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       const message = journal.redact(err.message);
       say(`✗ ${message}`);
       state.set('migration', { ...(state.get('migration') ?? {}), phase: 'failed', error: message, updatedAt: now(), needsCheck: namesMoved });
+      if (job?.phase === 'needs-check') {
+        await notify(`⚠️ Плановая смена остановлена: ${message}. Оба VPS сохранены.`);
+        throw err;
+      }
       if (namesMoved) {
         if (server) orders.done(server.name);
         if (finishPlanned) savePlan({ phase: 'needs-check', error: message });

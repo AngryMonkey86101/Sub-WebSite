@@ -5,6 +5,11 @@ import { migrationEvent } from './migrationLog.js';
 
 const rotationAnchor = (state) => state.get('rotation')?.lastAt ?? state.get('startedAt');
 
+function earlyFinishDue(config, result, now) {
+  return config.emergency?.enabled && result?.status === 'down' && !result.selfOfflineAt &&
+    Number.isFinite(result.since) && now - result.since >= config.emergency.afterMin * 60000;
+}
+
 function rotationKey(config, state) {
   const { everyDays, at, overlapHours, intervalHours } = config.rotation;
   if (intervalHours) return [rotationAnchor(state), 'hours', intervalHours, overlapHours].join('/');
@@ -55,8 +60,10 @@ function createPlannedRotation({ config, state, storage, orders, start, notify, 
       ['prepared', 'finishing', 'needs-check'].includes(job.phase);
   }
 
+  // true — этот цикл уже занят переездом. Между запуском процесса и
+  // появлением migration.lock аварийная ветка не должна успеть купить VPS.
   async function tick(result) {
-    if (running || existsSync(lock)) return;
+    if (running || existsSync(lock)) return true;
     const job = status();
     if (job?.phase === 'preparing' || job?.phase === 'finishing') {
       // После остановки процесса между командами нельзя повторять запрос, который мог выполниться.
@@ -70,9 +77,9 @@ function createPlannedRotation({ config, state, storage, orders, start, notify, 
         migrationEvent(config, now, job.logId, '✗ Плановая смена прервалась', true);
         await notify(`⚠️ Плановая смена прервалась.${job.freezeStarted ? ' Проверьте старый и новый VPS и записи DNS. Оба VPS сохранены.' : ' Старый сервер продолжает работать. Следующая попытка — по расписанию.'}`);
       }
-      return;
+      return true;
     }
-    if (needsAttention()) return;
+    if (needsAttention()) return true;
     if (job?.phase === 'prepared') {
       const expired = now() >= job.expiresAt;
       if (expired || !config.rotation.enabled || !samePlan(job) || !config.autoProviders.includes(job.server.provider)) {
@@ -84,19 +91,24 @@ function createPlannedRotation({ config, state, storage, orders, start, notify, 
         const reason = expired ? 'истекло время ожидания переключения' : 'расписание, хостер или рабочий сервер изменились';
         migrationEvent(config, now, job.logId, `Плановая смена отменена — ${reason}. ${serving ? 'VPS уже используется и сохранён.' : 'VPS поставлен в очередь на удаление.'}`);
         await notify(`ℹ️ Плановая смена отменена: ${reason}. ${serving ? 'VPS уже используется и сохранён.' : 'Подготовленный VPS поставлен в очередь на удаление.'}`);
-      } else if (result?.status === 'up' && now() >= job.at) {
-        launch('finish', job);
+      } else if ((result?.status === 'up' || result?.status === 'down') &&
+          (now() >= job.at || earlyFinishDue(config, result, now()))) {
+        // Сохраняем исходное время слота. Ранний запуск работник перепроверит
+        // по тому же эпизоду недоступности, уже под замком переезда.
+        launch('finish', { ...job, outageSince: result.status === 'down' ? result.since : null });
       }
-      return;
+      return true;
     }
-    if (!config.rotation.enabled || result?.status !== 'up' || !config.autoProviders.length) return;
+    if (!config.rotation.enabled || result?.status !== 'up' || !config.autoProviders.length) return false;
     const timetableNow = timetable();
     if (now() >= timetableNow.orderAt) {
       launch('prepare', { at: Math.max(timetableNow.next, now()), anchor: rotationAnchor(state), key: rotationKey(config, state) });
+      return true;
     }
+    return false;
   }
 
   return { tick, status, timetable, protects, needsAttention };
 }
 
-export { createPlannedRotation, rotationKey };
+export { createPlannedRotation, rotationKey, earlyFinishDue };
