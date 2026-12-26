@@ -30,11 +30,13 @@ async function zomroTest({ cloud, run, notify, orders = null, protects, cancel =
   if (amount < 0.5) throw new Error(`На балансе ${amount} ${currency} — пополните хотя бы до 1 EUR`);
 
   // до этого срока заказ ждёт сам тест; потом, если сервер так и остался, его удалит служба
-  const tracking = { until: now() + buildTimeoutMs + sshTimeoutMs + 15 * 60000, provider: cloud.provider ?? 'zomro' };
+  const tracking = { until: now() + buildTimeoutMs + sshTimeoutMs + 15 * 60000, provider: cloud.provider ?? 'zomro', purchasedAt: now() };
   let submitted = null;
   let ordered;
   try {
     ordered = await cloud.order({}, (name, terms) => {
+      tracking.purchasedAt = now();
+      tracking.price = terms?.price;
       orders?.reserve(name, { ...tracking, ...terms });
       submitted = name;
     });
@@ -54,7 +56,7 @@ async function zomroTest({ cloud, run, notify, orders = null, protects, cancel =
       expected: ordered.expected,
       onFound: (s) => {
         server = s;
-        orders?.track(ordered.name, { ...tracking, id: s.id });
+        orders?.found(s, tracking);
       },
       progress: ({ minutes: m, status }) => out(`  … собирается ${m} мин, состояние: ${status}`)
     });
@@ -111,10 +113,15 @@ async function zomroTest({ cloud, run, notify, orders = null, protects, cancel =
     const target = ordered.abandoned ? null : server ?? (await cloud.servers()).find((s) => s.name === ordered.name);
     if (target) {
       try {
+        if (protects?.(tracking.provider, target)) throw new Error('VPS защищён от удаления');
         await cloud.removeWhenReady(target.id, {
+          expectedName: ordered.name, guard: v => !protects?.(tracking.provider, v),
           timeoutMs: buildTimeoutMs,
           progress: () => out(`  … Zomro не даёт удалить сервер ${target.id}, пока он собирается — жду конца сборки (до ${Math.round(buildTimeoutMs / 60000)} мин)`)
         });
+        if (orders && (await cloud.servers()).some(s => s.id === target.id)) {
+          orders.enqueue({ provider: tracking.provider, id: target.id, name: ordered.name, paidUntil: target.paidUntil, deleteRequestedAt: now() });
+        }
         orders?.done(ordered.name);
         out(`✓ Удаление сервера ${target.id} отправлено — через ${minutes()} после заказа`);
       } catch (err) {
@@ -133,10 +140,15 @@ async function zomroTest({ cloud, run, notify, orders = null, protects, cancel =
   }
   // удалился ли на самом деле
   for (let i = 0; i < 20; i++) {
-    const still = (await cloud.servers()).find((s) => s.name === ordered.name);
-    if (!still || /delet|удал|closed/i.test(still.status ?? '')) {
+    const still = (await cloud.servers()).find((s) => s.name === ordered.name || (server?.id && s.id === server.id));
+    if (!still) {
+      if (server?.id) orders?.dequeue(tracking.provider, server.id);
       out(`✓ Сервер удалён — всё заняло ${minutes()}`);
       return { ok: true, minutes: (now() - started) / 60000 };
+    }
+    if (/delet|удал/i.test(still.status ?? '')) {
+      out(`Удаление VPS ${still.id} ещё не подтверждено хостером.`);
+      return { ok: false };
     }
     await wait(15000);
   }

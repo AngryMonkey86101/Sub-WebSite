@@ -2,6 +2,9 @@ import { loadConfig, ConfigError } from './config.js';
 import { createDispatcher, keysHelp } from './app.js';
 import { zomroTest } from './zomroTest.js';
 import { MAX_MIGRATION_ORDERS, ZOMRO_BUILD_LIMIT_MS } from './tariffPick.js';
+import { showTariffStats } from './tariffStats.js';
+import { createBilling, showCosts } from './billing.js';
+import { createCloud } from './cloud.js';
 import { msk, span, ago, lastMove } from './schedule.js';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { abandonMigration } from './hang.js';
@@ -38,6 +41,8 @@ const HELP = `Команды:
               и сервер, созданный не диспетчером (например, прежний рабочий после переезда)
   tariffs [--tsv]  тарифы Zomro для посуточного заказа во всех дата-центрах, с ценой за день
   tariff      выбранный тариф: дата-центр, название, цена
+  tariff-stats  статистика сборок Zomro, приоритет и временно исключённые тарифы
+  costs [--offline]  расходы на VPS за 30 дней, без --offline также запросить список списаний Zomro
   tariff-check ТАРИФ ДАТАЦЕНТР  можно ли заказать тариф и какой образ ОС взять (только чтение)
   order-form ТАРИФ ДАТАЦЕНТР  форма заказа Zomro как есть, сокращённо (только чтение): где искать
               образы ОС; пароли, почта и телефоны скрыты
@@ -145,6 +150,12 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
   // Журналы доступны и при ошибке настроек или отсутствии ключей.
   if (command === 'migrate-logs') return showMigrationLogs(env.DATA_DIR?.trim() || '/data', argv[1], out);
   const config = loadConfig(env);
+  if (command === 'tariff-stats') return showTariffStats(config, out, deps.now);
+  if (command === 'costs') {
+    const now = deps.now ?? Date.now;
+    const cloud = !argv.includes('--offline') && config.zomro ? createCloud({ settings: config.zomro, now, fetch: deps.fetch }) : null;
+    return showCosts({ billing: createBilling(config.dataDir, now), cloud, offset: config.zomro?.billingOffset, out, now });
+  }
   const d = await createDispatcher({ config, ...deps });
   // хостер для команды: --provider ИМЯ, иначе первый по CLOUD_ORDER
   const providersOf = () => {
@@ -250,7 +261,7 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
           const mark = queued.has(`${name}:${s.id}`) ? '🗑' : s.ours ? '◆' : ' ';
           // для menu.sh: хостер, номер, имя, IP, состояние, цена, свой ли, в очереди ли
           if (tsv) out([name, s.id, s.name, s.ip ?? '', s.status ?? '', s.cost ?? '', s.ours ? 1 : 0, queued.has(`${name}:${s.id}`) ? 1 : 0].map((x) => String(x).replace(/[\t\n]/g, ' ').trim() || '-').join('\t'));
-          else out(`${mark} ${s.id}  ${s.name || '—'}  ${s.ip ?? 'без IPv4'}  ${s.status ?? '?'}  ${s.cost ?? ''}`);
+          else out(`${mark} ${s.id}  ${s.name || '—'}  ${s.ip ?? 'без IPv4'}  ${s.status ?? '?'}  ${s.cost ?? ''}${s.paidUntil ? '  оплачен до ' + msk(s.paidUntil) : ''}`);
         }
         if (!tsv && !list.length) out('  серверов нет');
       }
@@ -309,15 +320,15 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
           out(`Сервер ${target.name || target.id} создан не диспетчером. Если его точно нужно удалить: delete-queue add ${providerArg} ${idArg} --foreign`);
           return 2;
         }
-        if (d.state.get('rotation')?.server?.ip && target.ip === d.state.get('rotation').server.ip) {
-          out(`Сервер ${target.name} — рабочий (на нём сейчас портал и VPN). Его диспетчер в очередь не поставит`);
+        if (!await d.maintenance.canRemove(providerArg, target)) {
+          out(`Защита VPS ${target.id}. Не подтверждено, что его можно удалить.`);
           return 1;
         }
-        d.orders.enqueue({ provider: providerArg, id: target.id, name: target.name, foreign });
-        out(`✓ ${target.name || target.id} (${NAMES[providerArg]}, сейчас: ${target.status ?? '?'}) — в очереди на удаление. Служба удалит его, как только хостер позволит (проверка раз в 10 минут)`);
-        const r = await d.orders.sweep({ clouds: d.clouds, notify: d.notify });
+        d.orders.enqueue({ provider: providerArg, id: target.id, name: target.name, foreign, paidUntil: target.paidUntil });
+        out(`✓ ${target.name || target.id} (${NAMES[providerArg]}, сейчас: ${target.status ?? '?'}) — в очереди на удаление. Служба проверит фактическое удаление.`);
+        const r = await d.orders.sweep({ clouds: d.clouds, notify: d.notify, protects: d.planned.protects, canRemove: d.maintenance.canRemove });
         if (r.removed.length) out(`✓ Уже удалён: ${r.removed.join(', ')}`);
-        else if (r.waiting.length) out('… Пока собирается — хостер удалить не даёт, жду');
+        else if (r.waiting.length) out('… Удаление пока не подтверждено.');
         return 0;
       }
       const q = d.orders.queue();
@@ -329,12 +340,13 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
         out('Очередь на удаление пуста');
         return 0;
       }
-      out('Очередь на удаление (проверка раз в 10 минут):');
-      for (const e of q) out(`  🗑 ${NAMES[e.provider]} ${e.id} ${e.name || ''} — поставлен ${msk(e.orderedAt)}; ${e.checkedAt ? `проверен ${msk(e.checkedAt)}, состояние: ${e.status ?? '?'}${e.error ? `, ошибка: ${e.error}` : ', ждёт конца сборки'}` : 'ещё не проверялся'}`);
+      out('Очередь на удаление (обычно раз в 10 минут, при риске продления или ожидании удаления — каждую минуту)');
+      for (const e of q) out(`  🗑 ${NAMES[e.provider]} ${e.id} ${e.name || ''} — поставлен ${msk(e.orderedAt)}, ${e.deleteRequestedAt ? 'ждём подтверждения удаления' : e.status ?? 'ещё не проверялся'}${e.error ? ', ошибка: ' + e.error : ''}${e.paidUntil ? ', срок до ' + msk(e.paidUntil) : ''}`);
       return 0;
     }
     case 'schedule': {
       const s = d.planned.timetable();
+      const currentTime = deps.now?.() ?? Date.now();
       const job = d.planned.status();
       const auto = config.autoProviders.map((n) => NAMES[n]).join(' → ') || 'нет';
       const manual = config.providers.filter((n) => config.modes[n] === 'manual').map((n) => NAMES[n]);
@@ -344,7 +356,13 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
         out(`Хостеры для автоматического переезда (авария): ${auto}${manual.length ? `; только по запросу: ${manual.join(', ')}` : ''}`);
         return 0;
       }
-      out(`Плановая смена: каждые ${s.everyDays} дн. в ${s.at} МСК, новый сервер заказывается за ${s.overlapHours} ч`);
+      if (s.intervalHours) {
+        out('Тёплый переезд каждые 20 ч, заказ за 1 ч, старый VPS до 2 ч после проверки, запас на удаление 1 ч.');
+        out(s.paidUntil ? `Расчётный предел для смены — ${msk(s.paidUntil)}. Если API не вернул срок, берём 24 ч с заказа.` : 'Срок оплаты неизвестен, используется интервал от последнего переезда.');
+        for (const old of d.orders.list().filter(e => e.purpose === 'old')) {
+          out(`Прежний VPS ${old.id} — ${old.deleteRequestedAt ? 'ожидаем подтверждения удаления' : 'удаление с ' + msk(old.until)}${old.paidUntil ? ', предел ' + msk(old.paidUntil) : ''}`);
+        }
+      } else out(`Плановая смена: каждые ${s.everyDays} дн. в ${s.at} МСК, новый сервер заказывается за ${s.overlapHours} ч`);
       out(`Хостеры для смены: ${auto}${manual.length ? `; только по запросу: ${manual.join(', ')}` : ''}`);
       out(`Последняя смена: ${s.lastAt ? `${msk(s.lastAt)} — ${ago(Date.now() - s.lastAt)}` : 'ещё не было'}`);
       if (job?.phase === 'preparing' || job?.phase === 'prepared' || job?.phase === 'finishing') {
@@ -353,9 +371,9 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
         if (job.server) out(`Новый сервер: ${job.server.name}`);
         return 0;
       }
-      out(`Следующая смена: ${msk(s.next)} — через ${span(s.left)}`);
-      out(`Заказ нового сервера: ${msk(s.orderAt)}${s.orderAt <= Date.now() ? ' (время уже наступило)' : ` — через ${span(s.orderAt - Date.now())}`}`);
-      if (d.planned.needsAttention()) out(`⚠️ Плановая смена приостановлена: ${job.error}. Проверьте оба VPS и DNS.`);
+      out(`Следующая смена: ${msk(s.next)}${s.left <= 0 ? ' (время уже наступило)' : ' — через ' + span(s.left)}`);
+      out(`Заказ нового сервера: ${msk(s.orderAt)}${s.orderAt <= currentTime ? ' (время уже наступило)' : ` — через ${span(s.orderAt - currentTime)}`}`);
+      if (d.planned.needsAttention()) out(`⚠️ Плановая смена приостановлена: ${job?.error ?? d.state.get('migration')?.error}. Проверьте оба VPS и DNS.`);
       else if (!config.autoProviders.length) out('⚠️ Плановая смена не запустится: нет хостеров в режиме auto.');
       else if (job?.phase === 'failed') out(`⚠️ Плановая смена на ${msk(job.at)} не удалась: ${job.error}`);
       return 0;
@@ -380,7 +398,8 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
         } catch (err) {
           out(`⚠️ Образ ОС не подтверждён: ${err.message}`);
         }
-        out(`При переезде смена тарифа после ${ZOMRO_BUILD_LIMIT_MS / 60000} мин сборки. Всего до ${MAX_MIGRATION_ORDERS} заказов на переезд.`);
+        out(`При переезде смена тарифа сразу после подтверждения ошибки или через ${ZOMRO_BUILD_LIMIT_MS / 60000} мин сборки. Всего до ${MAX_MIGRATION_ORDERS} заказов на переезд.`);
+        out('После ошибки сборки тариф пропускается 24 ч. Приоритет следующего переезда и статистика — tariff-stats.');
       } else out(`Образ ОС: ${settings.os || 'Ubuntu 24.04 — подберётся при заказе'}`);
       const timeout = name === 'zomro' ? Math.max(ZOMRO_BUILD_LIMIT_MS, settings.buildTimeout) : settings.buildTimeout;
       out(`Общий срок ожидания ответа о готовности VPS при переезде — до ${Math.round(timeout / 60000)} мин, SSH — до ${Math.round(settings.sshTimeout / 60000)} мин`);
@@ -569,13 +588,17 @@ async function main(argv, { env = process.env, out = console.log, deps = {} } = 
         return 2;
       }
       const target = await cloud.server(id);
-      if (!(await cloud.remove(id, { allow: argv.includes('--foreign') ? id : null }))) {
+      if (target && !await d.maintenance.canRemove(name, target)) {
+        out(`Защита VPS ${id}. Не подтверждено, что его можно удалить.`);
+        return 1;
+      }
+      if (!target || !(await cloud.remove(id, { allow: argv.includes('--foreign') ? id : null, expectedName: target.name,
+        guard: s => s.ip === target.ip && !d.planned.protects(name, s) }))) {
         out(`Сервера ${id} у ${NAMES[name]} нет`);
         return 1;
       }
-      if (target?.name && /^family-vpn-/.test(target.name)) d.orders.done(target.name);
-      d.orders.dequeue(name, id);
-      out(`✓ Удаление сервера ${id} (${target?.name ?? '?'}) у ${NAMES[name]} отправлено. Проверка — servers через минуту`);
+      d.orders.enqueue({ provider: name, id, name: target.name, foreign: argv.includes('--foreign'), paidUntil: target.paidUntil, deleteRequestedAt: Date.now() });
+      out(`Удаление сервера ${id} (${target.name}) у ${NAMES[name]} отправлено. Служба проверит исчезновение из списка.`);
       return 0;
     }
     case 'cloud-test':

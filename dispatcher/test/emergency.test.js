@@ -144,6 +144,13 @@ test('монитор: тревога через 15 мин говорит, ког
     clock = T0 + 15 * MIN;
     await monitor.tick();
     assert.match(notes.at(-1), /🔴 Из РФ сервер недоступен 15 мин[\s\S]*Если не вернётся, через 15 мин диспетчер сам переедет на новый сервер \(аварийный переезд\)/);
+    state.set('monitor', { status: 'down', since: T0 });
+    const ready = createMonitor({ config: { ...config, autoProviders: ['zomro'] }, state,
+      notify: async text => notes.push(text), fetch, now: () => clock, lookup: async () => ({ address: '45.91.201.169' }),
+      plannedStatus: () => ({ phase: 'prepared', expiresAt: T0 + 60 * MIN, server: { provider: 'zomro', name: 'family-vpn-test' } }) });
+    await ready.tick();
+    assert.match(notes.at(-1), /Уже подготовлен VPS family-vpn-test.*без нового заказа/);
+    assert.doesNotMatch(notes.at(-1), /Переезд сейчас/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

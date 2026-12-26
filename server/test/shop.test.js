@@ -567,9 +567,9 @@ test('переход на места: у каждого покупателя м�
 });
 
 test('админка: раздел «Продажи» — тарифы, настройки, подтверждение заказа', async () => {
-  const { db, portal, shop, tap, delivered } = setup();
-  const server = createServer(createApp({ portal, config, shop }));
-  const without = createServer(createApp({ portal, config }));
+  const { db, portal, shop, tap, delivered, now } = setup();
+  const server = createServer(createApp({ portal, config, shop, now }));
+  const without = createServer(createApp({ portal, config, now }));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   await new Promise((resolve) => without.listen(0, '127.0.0.1', resolve));
   const at = (srv) => `http://127.0.0.1:${srv.address().port}`;

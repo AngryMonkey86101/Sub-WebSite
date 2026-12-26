@@ -84,6 +84,7 @@ case "$*" in
   *" src/cli.js available --provider "*) echo "Можно заказать ($*)" ;;
   *" src/cli.js tariff-check 8235 19 --provider zomro") printf 'ok${T}11111111-2222-4333-8444-555555555555${T}Ubuntu 24.04 x64\\n' ;;
   *" src/cli.js tariff --provider "*) echo "Тариф: из .env ($*)" ;;
+  *" src/cli.js tariff-stats") echo "ДЦ 17, тариф 7864 — успешно 1, неудачно 0, проверим первым" ;;
   *" src/cli.js tariffs --provider "*) echo "Тарифы ($*)" ;;
   *" src/cli.js migrate-status") echo "Переездов ещё не было" ;;
   *" src/cli.js migrate-logs") echo "1. Переезд по команде" ;;
@@ -118,6 +119,13 @@ test('menu.sh: главное меню, экраны и возврат по Ente
   const quiet = t.run('0\n', { NO_LAST: '1' });
   assert.equal(quiet.status, 0, quiet.err);
   assert.match(quiet.out, /главное меню ══\n\n {2}1 — Состояние сервера/);
+});
+
+test('menu.sh: пункт 5 показывает статистику сборок Zomro вместе с выбранным тарифом', () => {
+  const res = setup('stats').run('5\n\n0\n');
+  assert.equal(res.status, 0, res.err);
+  assert.match(res.out, /Тариф: из \.env[\s\S]*ДЦ 17, тариф 7864 — успешно 1, неудачно 0, проверим первым/);
+  assert.equal(res.calls.filter(c => c.endsWith('tariff-stats')).length, 1);
 });
 
 test('menu.sh: смена тарифа — дата-центр, тариф по цене, проверка образа ОС, запись в .env', () => {
@@ -181,6 +189,18 @@ test('menu.sh: переезд сейчас — в фоне, с ходом из �
   res = t.run('7\n3\n1\n\n0\n', both);
   assert.ok(res.calls.includes('compose --ansi never exec -d dispatcher node src/cli.js migrate --yes --provider aeza'));
   assert.ok(!res.calls.some((c) => c.includes('> /data/migrate.log')));
+});
+
+test('menu.sh: режим 20h включается явно, выбор количества дней возвращает календарь', () => {
+  const t = setup('warm20');
+  const enabled = t.run('9\n20h\n\n0\n');
+  assert.equal(enabled.status, 0, enabled.err);
+  assert.match(t.env(), /^ROTATION_INTERVAL_H=20$/m);
+  assert.match(enabled.out, /До двух платных заказов/);
+  t.run('9\n4\n\n0\n');
+  assert.match(t.env(), /^ROTATION_INTERVAL_H=0$/m);
+  assert.match(t.env(), /^ROTATION_DAYS=4$/m);
+  assert.ok(t.run('17\n\n0\n').calls.some(c => c.endsWith('src/cli.js costs')));
 });
 
 test('menu.sh: время и период переезда — проверка ввода, запись в .env, перезапуск', () => {

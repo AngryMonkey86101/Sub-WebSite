@@ -295,7 +295,7 @@ fi
 (cd "$APP" && docker compose stop portal caddy) >/dev/null 2>&1 || true
 # база — на том портала; владелец — пользователь node, от которого работает портал
 compose run --rm --no-deps -T -u root --entrypoint sh -v "$WORK:/restore:ro" portal -c \
-  'cp /restore/portal.sqlite /data/portal.sqlite && rm -f /data/portal.sqlite-wal /data/portal.sqlite-shm && chown node:node /data/portal.sqlite && chmod 600 /data/portal.sqlite'
+  'cp /restore/portal.sqlite /data/portal.sqlite && cmp /restore/portal.sqlite /data/portal.sqlite && rm -f /data/portal.sqlite-wal /data/portal.sqlite-shm && chown node:node /data/portal.sqlite && chmod 600 /data/portal.sqlite'
 # забыть состояние старого сервера: сторож не тронет DuckDNS до шага 7, бэкап подождёт ключей
 compose run --rm --no-deps -T portal "${PORTAL_CLI[@]}" restored
 compose up -d amnezia-api
@@ -317,14 +317,21 @@ PEERS=$(docker exec "$AWG" awg show awg0 peers | grep -c . || true)
 [ "$PEERS" -ge "$CLIENTS" ] \
   || die "В AmneziaWG ключей клиентов $PEERS, а в бэкапе $CLIENTS — смотрите docker logs $AWG"
 ok "Ключ сервера прежний, клиентов в AmneziaWG: $PEERS из $CLIENTS"
+# Сверяем каждый ключ после перезапуска, в том числе выданные в ожидании
+# --finish. Оба файла в закрытом каталоге WORK, в журнал идут только количества.
+docker exec "$AWG" awg show awg0 allowed-ips > "$WORK/allowed-ips"
+VERIFY_ARGS=()
+if [ "$DRILL" -eq 1 ]; then VERIFY_ARGS+=(--dry-run); fi
+jq -ce --rawfile ips "$WORK/allowed-ips" '{wgConfig: .amneziaWg3.wgConfig, allowedIps: $ips}' "$WORK/amnezia.json" \
+  | compose run --rm --no-deps -T portal "${PORTAL_CLI[@]}" verify-access "${VERIFY_ARGS[@]}"
+# До этого места бот и платежи ещё на паузе. Ошибка установки служб
+# не должна приводить к откату после того, как новый бот уже принял заказ.
+bash "$APP/scripts/install-reboot.sh"
+bash "$APP/scripts/install-dispatcher-key.sh"
 # портал — с прежними ключами; Caddy — только после переноса имён: иначе Let's Encrypt откажет и
 # временно заблокирует выпуск
 compose up -d portal
 ok "Портал запущен"
-# служба перезагрузки по команде из бота и админки — том данных уже есть
-bash "$APP/scripts/install-reboot.sh"
-# доступ диспетчера в РФ к бэкапу, если он есть в .env (dispatcher/README.md)
-bash "$APP/scripts/install-dispatcher-key.sh"
 
 if [ "$DRILL" -eq 1 ]; then
   printf '\n%s\n' "${BOLD}${GREEN}Учения пройдены.${R} Бэкап расшифрован, AmneziaWG поднят с прежним ключом сервера,"

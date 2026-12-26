@@ -8,6 +8,7 @@ import { run as defaultRun } from './run.js';
 import { createCloud } from './cloud.js';
 import { createAeza } from './aeza.js';
 import { createOrders } from './orders.js';
+import { createMaintenance } from './maintenance.js';
 import { createMigration } from './migrate.js';
 import { createMigrationLog } from './migrationLog.js';
 import { createCancel } from './cancel.js';
@@ -54,7 +55,7 @@ async function createDispatcher({ config, fetch = globalThis.fetch, run = defaul
     now
   });
   const keys = await ensureKeys(config.dataDir, { run });
-  monitor = createMonitor({ config, state, notify, fetch, ...(lookup ? { lookup } : {}), now, log: migrationLog });
+  monitor = createMonitor({ config, state, notify, fetch, ...(lookup ? { lookup } : {}), now, log: migrationLog, plannedStatus: () => plannedState.get('job') });
   backups = createBackups({ config, keys, state, notify, isServerUp: monitor.isUp, run: migrationRun, now, log: migrationLog });
   // хостеры в порядке CLOUD_ORDER: первый — основной; cloud — он же (для команд без --provider)
   const make = { zomro: () => createCloud({ settings: config.zomro, fetch, now, trace: journal.write }), aeza: () => createAeza({ settings: config.aeza, fetch, now }) };
@@ -71,12 +72,13 @@ async function createDispatcher({ config, fetch = globalThis.fetch, run = defaul
     spawnMigration(['--emergency', String(minutes)]).catch((err) => log.error?.(`Аварийный переезд: ${err.message}`));
   }), now, log });
   const planned = createPlannedRotation({
-    config, state, storage: plannedState, orders, notify, now, log, currentIp: () => monitor.status().ip,
+    config, state, storage: plannedState, orders, billing: orders.billing, notify, now, log, currentIp: () => monitor.status().ip,
     start: startPlanned ?? (({ stage, at }) => spawnMigration(['--planned', stage, String(at)]))
   });
   // баланс Zomro меньше порога — напоминания админу, пока не пополнят (balance.js)
   const balance = createBalanceWatch({ config, state, cloud: clouds.zomro ?? null, notify, now, log });
-  return { config, state, notify, keys, monitor, backups, cloud, clouds, orders, migration, cancel, emergency, planned, balance, run };
+  const maintenance = createMaintenance({ config, state, orders, planned, monitor, resolve, clouds, notify, now, log });
+  return { config, state, notify, keys, monitor, backups, cloud, clouds, orders, migration, cancel, emergency, planned, balance, run, maintenance };
 }
 
 function spawnMigration(args) {

@@ -32,9 +32,10 @@ const lockPath = (config) => join(config.dataDir, 'migration.lock');
 function abandonMigration({ config, state, now = () => Date.now() }, reason) {
   const m = state.get('migration') ?? {};
   rmSync(lockPath(config), { force: true });
-  state.set('migration', { ...m, phase: 'failed', error: reason, updatedAt: now() });
+  const frozenRisk = ['freeze', 'finish', 'verify'].includes(m.phase);
+  state.set('migration', { ...m, phase: 'failed', error: reason, updatedAt: now(), ...(frozenRisk ? { needsCheck: true } : {}) });
   migrationEvent(config, now, m.logId, `✗ Переезд ${reason}`, true);
-  return { was: m.phase ?? null, server: m.server ?? null, frozenRisk: ['freeze', 'finish', 'verify'].includes(m.phase) };
+  return { was: m.phase ?? null, server: m.server ?? null, frozenRisk };
 }
 
 function alive(pid) {

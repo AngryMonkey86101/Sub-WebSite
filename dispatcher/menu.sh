@@ -161,6 +161,10 @@ screen_current() {
   local name title
   while IFS=$'\t' read -r name title; do
     cli tariff --provider "$name"
+    if [ "$name" = zomro ]; then
+      printf '\n'
+      cli tariff-stats
+    fi
     printf '\n'
   done < <(providers)
   pause
@@ -309,7 +313,8 @@ screen_migrate() {
   fi
   cli migrate-status
   printf '\n%sЧто будет:%s\n' "$B" "$R"
-  printf '  1. До двух заказов на весь переезд. Если Zomro собирает VPS 20 минут, пробуем другой тариф в том же дата-центре.\n'
+  printf '  1. До двух заказов на весь переезд. Другой тариф Zomro пробуем при подтверждённой ошибке или через 20 минут сборки.\n'
+  printf '     Сначала проверим последний успешный тариф. После неудачной сборки пропускаем тариф 24 ч (статистика в пункте 5).\n'
   printf '  2. Подготовка нового сервера из последнего бэкапа: AmneziaWG с прежними ключами.\n'
   printf '  3. Заморозка старого (бот, оплаты и сайт — на паузе, VPN работает) и финальный бэкап.\n'
   printf '  4. Перенос портала, бота и имён DuckDNS на новый сервер. Ключи у семьи не меняются.\n'
@@ -366,6 +371,7 @@ ask_value() {
 
 apply_schedule() {
   if migration_running; then printf '\n%sИдёт переезд — изменить расписание можно после него%s\n' "$Y" "$R"; return; fi
+  if [ "$1" = ROTATION_DAYS ] || [ "$1" = ROTATION_TIME ]; then set_env ROTATION_INTERVAL_H 0; fi
   set_env "$1" "$2"
   compose up -d >/dev/null 2>&1 || { printf '%sДиспетчер не перезапустился%s\n' "$RD" "$R"; return; }
   printf '\n%s✓ Сохранено.%s\n\n' "$G" "$R"
@@ -375,6 +381,7 @@ apply_schedule() {
 screen_time() {
   header 'Время переезда'
   cli schedule
+  if [ "$(setting ROTATION_INTERVAL_H)" = 20 ]; then printf 'Сохранение времени вернёт календарное расписание.\n'; fi
   local value
   value=$(ask_value 'Новое время по Москве, ЧЧ:ММ (например 04:00; пусто — назад):' '^([01][0-9]|2[0-3]):[0-5][0-9]$') || return
   apply_schedule ROTATION_TIME "$value"
@@ -385,7 +392,14 @@ screen_period() {
   header 'Период переезда'
   cli schedule
   local value
-  value=$(ask_value 'Менять сервер раз в столько дней, 1–30 (пусто — назад):' '^([1-9]|[12][0-9]|30)$') || return
+  printf '\n20h — тёплая смена каждые 20 часов. Заказ за 1 ч, до 2 ч на переподключение, 1 ч запаса на удаление.\n'
+  printf 'До двух платных заказов за один переезд. Если время заказа прошло, подготовка может начаться сразу.\n'
+  value=$(ask_value '20h — тёплая смена, число 1–30 — календарный период в днях (пусто — назад):' '^(20h|[1-9]|[12][0-9]|30)$') || return
+  if [ "$value" = 20h ]; then
+    apply_schedule ROTATION_INTERVAL_H 20
+    pause
+    return
+  fi
   apply_schedule ROTATION_DAYS "$value"
   pause
 }
@@ -558,7 +572,11 @@ screen_rotation() {
   case "${on,,}" in
     0|off|no|false|нет)
       next=1
-      printf '  %s1%s — включить плановую смену (раз в %s дн.)\n' "$B" "$R" "$(setting ROTATION_DAYS | grep . || echo 3)"
+      if [ "$(setting ROTATION_INTERVAL_H)" = 20 ]; then
+        printf '  %s1%s — включить тёплую смену каждые 20 часов\n' "$B" "$R"
+      else
+        printf '  %s1%s — включить плановую смену (раз в %s дн.)\n' "$B" "$R" "$(setting ROTATION_DAYS | grep . || echo 3)"
+      fi
       ;;
     *)
       next=0
@@ -661,7 +679,7 @@ main_menu() {
     printf '  %s2%s — Время до переезда\n' "$B" "$R"
     printf '  %s3%s — Пинг до сервера за рубежом\n' "$B" "$R"
     printf '  %s4%s — Актуальные цены на тарифы\n' "$B" "$R"
-    printf '  %s5%s — Выбранный тариф\n' "$B" "$R"
+    printf '  %s5%s — Выбранный тариф и статистика сборок\n' "$B" "$R"
     printf '  %s6%s — Изменить тариф\n' "$B" "$R"
     printf '  %s7%s — Переезд сейчас\n' "$B" "$R"
     printf '  %s8%s — Изменить время переезда\n' "$B" "$R"
@@ -673,6 +691,7 @@ main_menu() {
     printf '  %s14%s — Обновить портал на сервере VPN\n' "$B" "$R"
     printf '  %s15%s — Перезапустить диспетчер\n' "$B" "$R"
     printf '  %s16%s — Журналы последних 10 переездов\n' "$B" "$R"
+    printf '  %s17%s — Расходы на VPS за 30 дней\n' "$B" "$R"
     printf '  %s0%s — Выход\n' "$B" "$R"
     case "$(ask)" in
       1) screen_status ;;
@@ -691,6 +710,7 @@ main_menu() {
       14) screen_portal_update ;;
       15) screen_restart ;;
       16) screen_migration_logs ;;
+      17) header 'Расходы на VPS'; cli costs; pause ;;
       0) clear 2>/dev/null || true; exit 0 ;;
       *) ;;
     esac
