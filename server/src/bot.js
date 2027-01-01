@@ -114,7 +114,7 @@ function createBotCommands({ portal, config, watchdog = null, heartbeat = null, 
     const rows = list.map((m) => {
       const devices = m.role === 'admin' ? m.devices.length : `${m.devices.length}/${m.device_limit}`;
       const role = m.role === 'admin' ? ' · админ' : '';
-      return `${code(m.code)}${esc(role)} · ${esc(memberState(m))} · устройств ${devices}`;
+      return `${code(m.code)}${esc(role)} · ${esc(memberState(m, now()))} · устройств ${devices}`;
     });
     return [b(`👥 Участники: ${list.length}`), ...rows].join('\n');
   }

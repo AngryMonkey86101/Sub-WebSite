@@ -2,6 +2,10 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { verifyAccess } from '../src/verifyAccess.js';
 import { openDatabase } from '../src/db.js';
 import { loadConfig, ConfigError, MINUTE, HOUR, DAY } from '../src/config.js';
 import { createAmneziaClient } from '../src/amnezia.js';
@@ -156,6 +160,98 @@ function setup() {
   };
   return { db, yk, notes, delivered, portal, shop, client, admin, tap, orderOf, paidOrder, now, advance: (ms) => { clock += ms; } };
 }
+
+test('Переезд: ключ после подготовки и платёж во время заморозки без повторной выдачи', async (t) => {
+  const old = setup();
+  const { db, yk, portal, now } = old;
+  const dir = mkdtempSync(join(tmpdir(), 'payments-move-'));
+  const file = join(dir, 'final.sqlite');
+  let restored;
+  t.after(() => {
+    restored?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const peers = async () => {
+    const wgConfig = (await amnezia.serverBackup()).amneziaWg3.wgConfig;
+    const allowedIps = [...fake.state.clients.values()].filter(c => c.protocol === 'amneziawg3')
+      .map(c => `${c.id}\t${c.allowed}`).join('\n');
+    return JSON.stringify({ wgConfig, allowedIps });
+  };
+  const prepared = await peers();
+  await old.paidOrder('880');
+  const member = portal.memberByChat('880');
+  portal.activateInvite(portal.relinkMember(member.id).inviteToken);
+  const device = await portal.addDevice(member.id, { platform: 'android', protocol: 'amneziawg3' });
+  const { order } = await old.orderOf('881');
+  await old.shop.stopPayments();
+  const final = await peers();
+  db.exec(`VACUUM INTO '${file.replaceAll("'", "''")}'`);
+  db.close();
+  yk.succeed(order.payment_id); // Старый бот уже остановлен, уведомление не пришло.
+  restored = openDatabase(file);
+  const verify = input => verifyAccess({ db: restored, config, amnezia, input, now: now() });
+  await assert.rejects(verify(prepared), /из базы портала отсутствует/);
+  const result = await verify(final);
+  assert.equal(result.devices, 1);
+  assert.equal(result.slots, 2, 'второе оплаченное место пока без устройства');
+  assert.equal(result.open, 1);
+  const next = createPortal({ db: restored, config, amnezia, notify: () => {}, now });
+  assert.equal(next.devicesOf(member.id)[0].client_id, device.client_id);
+  const shop = createShop({ db: restored, config, portal: next, now, log: quiet, notify: () => {},
+    yookassa: createYooKassa({ settings: config.yookassa, fetch: yk.fetch }) });
+  const checks = yk.calls.length;
+  const startup = shop.poll();
+  const notice = shop.paymentNotice(order.payment_id);
+  await shop.stopPayments();
+  assert.equal(next.slotsOf(next.memberByChat('881').id).length, 2);
+  await startup;
+  assert.equal(await notice, 'paid');
+  assert.equal(yk.calls.length - checks, 1, 'одна проверка при одновременном уведомлении и опросе');
+  assert.equal((await verify(final)).open, 0);
+  assert.equal((await verify(final)).slots, 4);
+});
+
+test('Продление при переезде возвращает доступ существующему ключу и не создаёт второе место', async () => {
+  const { db, yk, portal, shop, now, advance, paidOrder } = setup();
+  try {
+    await paidOrder('883', 'order:1m:1:300');
+    const member = portal.memberByChat('883');
+    portal.activateInvite(portal.relinkMember(member.id).inviteToken);
+    const device = await portal.addDevice(member.id, { platform: 'ios', protocol: 'amneziawg3' });
+    const [slot] = portal.slotsOf(member.id);
+    advance(slot.until - now() + MINUTE);
+    await shop.sweep();
+    assert.equal(fake.state.clients.get(device.client_id).status, 'disabled');
+    const { order } = await shop.createOrder('883', '1m', 1, { renew: slot.id });
+    await shop.stopPayments();
+    yk.succeed(order.payment_id);
+    const next = createShop({ db, config, portal, now, log: quiet, notify: () => {},
+      yookassa: createYooKassa({ settings: config.yookassa, fetch: yk.fetch }) });
+    await next.poll();
+    await next.sweep();
+    const renewed = portal.slotsOf(member.id);
+    assert.equal(renewed.length, 1);
+    assert.equal(renewed[0].device_id, device.id);
+    assert.ok(renewed[0].until > now());
+    assert.equal(fake.state.clients.get(device.client_id).status, 'active');
+    assert.equal(await next.paymentNotice(order.payment_id), 'ignored');
+  } finally { db.close(); }
+});
+
+test('ЮKassa: после длительной остановки сначала проверяет оплату, при ошибке API оставляет заказ открытым', async () => {
+  const { db, yk, shop, orderOf, advance, portal } = setup();
+  const { order } = await orderOf('882');
+  advance(8 * DAY);
+  yk.succeed(order.payment_id);
+  yk.state.down = true;
+  await shop.poll();
+  assert.equal(db.prepare('SELECT payment_open FROM orders WHERE id = ?').get(order.id).payment_open, 1);
+  yk.state.down = false;
+  advance(10 * MINUTE);
+  await shop.poll();
+  assert.equal(portal.slotsOf(portal.memberByChat('882').id).length, 2);
+  db.close();
+});
 
 test('ЮKassa: настройки — оба ключа или ни одного, формат ключей', () => {
   const base = { PUBLIC_URL, AMNEZIA_API_KEY: API_KEY, KEY_ENCRYPTION_KEY: randomBytes(32).toString('base64') };

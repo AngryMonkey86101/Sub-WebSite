@@ -20,12 +20,28 @@ function nextRotation({ anchor, now, everyDays, at }) {
   return when;
 }
 
-function schedule({ config, state, now = Date.now(), after = now }) {
+function schedule({ config, state, now = Date.now(), after, paidUntil = null }) {
   const rotation = state.get('rotation') ?? {};
   const anchor = rotation.lastAt ?? state.get('startedAt') ?? now;
-  const next = nextRotation({ anchor, now: Math.max(now, after), everyDays: config.rotation.everyDays, at: config.rotation.at });
+  const intervalHours = config.rotation.intervalHours;
+  let next;
+  if (intervalHours) {
+    // Один час на подготовку уже включён в срок аренды. После переключения
+    // оставляем до двух часов на переподключение и один час на удаление.
+    const usual = (rotation.switchedAt ?? anchor) + intervalHours * HOUR;
+    next = paidUntil ? Math.min(usual, paidUntil - (config.migration.keepOldHours + 1) * HOUR) : usual;
+    // Если диспетчер пропустил окно, запускаем подготовку сейчас. После
+    // неудачи не оплачиваем заново тот же цикл при каждом опросе.
+    if (after != null) {
+      next = after + intervalHours * HOUR;
+      while (next <= now) next += intervalHours * HOUR;
+    }
+  } else {
+    next = nextRotation({ anchor, now: Math.max(now, after ?? now), everyDays: config.rotation.everyDays, at: config.rotation.at });
+  }
   return {
     enabled: config.rotation.enabled,
+    intervalHours, paidUntil,
     everyDays: config.rotation.everyDays,
     at: config.rotation.at,
     overlapHours: config.rotation.overlapHours,

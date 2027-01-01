@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { openDatabase } from './db.js';
 import { loadConfig, ConfigError, PROTOCOLS } from './config.js';
 import { createAmneziaClient, wgPeerList } from './amnezia.js';
+import { verifyAccess } from './verifyAccess.js';
 import { createTelegram } from './telegram.js';
 import { createWatchdog, detectPublicIp, describeStatus } from './watchdog.js';
 import { createBackup } from './backup.js';
@@ -25,6 +26,7 @@ const USAGE = `Команды:
   restored                        после переноса базы на новый сервер: забыть состояние старого
                                   (используется scripts/restore.sh)
   restore-vpn < amnezia.json      загрузить ключи сервера VPN из бэкапа в amnezia-api
+  verify-access                   сверить ключи и подписки до запуска портала (scripts/restore.sh)
   check [--keys]                  имена DuckDNS, бот Telegram и связь с amnezia-api; с --keys —
                                   пробный ключ каждого протокола (создаётся и сразу удаляется)
   repair-keys [--dry-run]         ключи AmneziaWG против портала: у участника не на паузе ключ
@@ -214,6 +216,11 @@ async function main(argv, {
         // ключи прежние — первый бэкап с этого сервера придёт в течение 10 минут
         db.prepare("DELETE FROM settings WHERE key = 'backup_last_at'").run();
         return;
+      case 'verify-access': {
+        const result = await verifyAccess({ db, config, drill: values['dry-run'], amnezia, input: await readAll(stdin) });
+        out(`✓ Сверка доступа пройдена. Устройств ${result.devices}, ключей AmneziaWG ${result.peers}, действующих мест ${result.slots}, открытых платежей ${result.open}`);
+        return;
+      }
       case 'repair-keys': {
         const r = await portal.repairKeys({ apply: !values['dry-run'] });
         for (const x of r.fixed) out(`${r.applied ? '✓ включён' : 'будет включён'}: ${x.name} — адрес ${x.address}`);

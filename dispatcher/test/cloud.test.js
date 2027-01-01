@@ -93,7 +93,7 @@ const noWait = async () => {};
 
 test('Zomro: настройки диспетчера — тариф, дата-центр и образ по умолчанию', () => {
   const config = loadConfig({ PORTAL_HOST: 'm2pr7x.duckdns.org', ZOMRO_USER: USER, ZOMRO_PASSWORD: PASSWORD });
-  assert.deepEqual(config.zomro, { url: 'https://api.zomro.com/', user: USER, password: PASSWORD, pricelist: '7864', datacenter: '17', os: '', buildTimeout: 90 * 60000, sshTimeout: 20 * 60000, balance: { min: 3, remindHours: 12 } });
+  assert.deepEqual(config.zomro, { url: 'https://api.zomro.com/', billingOffset: '+02:00', user: USER, password: PASSWORD, pricelist: '7864', datacenter: '17', os: '', buildTimeout: 90 * 60000, sshTimeout: 20 * 60000, balance: { min: 3, remindHours: 12 } });
   const slow = loadConfig({ PORTAL_HOST: 'm2pr7x.duckdns.org', ZOMRO_USER: USER, ZOMRO_PASSWORD: PASSWORD, ZOMRO_BUILD_MIN: '180', ZOMRO_SSH_MIN: '30' }).zomro;
   assert.equal(slow.buildTimeout, 180 * 60000);
   assert.equal(slow.sshTimeout, 30 * 60000);
@@ -401,7 +401,58 @@ test('уборка переносит только просроченный те
   s.name = name;
   await sweep();
   assert.deepEqual(deleted, [s.id]);
+  assert.equal(orders.queue().length, 1, 'после запроса ждём фактического удаления');
+  servers.pop();
+  await sweep();
   assert.deepEqual(orders.list(), []);
+});
+
+test('уборка просроченного переезда Zomro проверяет ID, уникальность имени и защиту перед переносом', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'expired-migration-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const orders = createOrders(dir, { now: () => 1000 });
+  const name = 'family-vpn-20261224-2056';
+  const server = { provider: 'zomro', id: '101', name, status: 'building', ours: true };
+  const tracking = { provider: server.provider, purpose: 'migration', until: 900 };
+  const removed = [];
+  const sweep = (rows, extra) => orders.sweep({ notify: async () => {}, ...extra,
+    cloud: { servers: async () => rows, remove: async id => removed.push(id) } });
+  orders.track(name, tracking);
+  await sweep([server, { ...server, id: '102' }]);
+  await sweep([server, { ...server, name: 'family-vpn-second' }]);
+  await sweep([{ ...server, ours: false }]);
+  await sweep([server], { protects: () => true });
+  await sweep([server], { canRemove: async () => false });
+  assert.deepEqual(orders.queue(), []);
+  assert.equal(orders.list()[0].purpose, 'migration');
+  orders.enqueue({ provider: 'zomro', name, id: '102' });
+  await sweep([server, { ...server, id: '102', name: 'family-vpn-renamed' }]);
+  assert.deepEqual(orders.queue().map(e => e.id), ['102']);
+  orders.dequeue('zomro', '102');
+  // Пока шла проверка, заказ продлили.
+  await sweep([server], { canRemove: async () => {
+    orders.track(name, { ...tracking, until: 2000 });
+    return true;
+  } });
+  assert.equal(orders.list()[0].until, 2000);
+  orders.track(name, { ...tracking, id: server.id, paidUntil: 5000 });
+  await sweep([{ ...server, id: '102' }]);
+  await sweep([server, { ...server, id: '102' }]);
+  assert.deepEqual(orders.queue(), []);
+  const collision = join(dir, 'orders', 'manual-zomro-101.json');
+  mkdirSync(collision);
+  await sweep([server], { log: {} });
+  assert.equal(orders.list()[0].purpose, 'migration');
+  rmSync(collision, { recursive: true });
+  await sweep([server]);
+  assert.equal(orders.queue()[0].paidUntil, 5000);
+  assert.equal(orders.queue()[0].id, server.id);
+  // Обрыв между созданием очереди и снятием исходной записи.
+  orders.track(name, tracking);
+  await sweep([server]);
+  assert.equal(orders.list().length, 1);
+  assert.equal(orders.queue()[0].paidUntil, 5000);
+  assert.deepEqual(removed, []);
 });
 
 test('tariffs: тарифы всех дата-центров с ценой за день и наличием; ничего не заказывает', async () => {

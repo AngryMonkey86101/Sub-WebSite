@@ -13,6 +13,46 @@ import { main } from '../src/cli.js';
 const UP = { status: 'up' };
 const DOWN = { status: 'down' };
 const CANDIDATE = { provider: 'zomro', id: '7300001', name: 'family-vpn-20261128-0800', ip: '192.0.2.2', ours: true, status: 'active' };
+const HOUR = 3600000;
+
+test('режим 20h: час на подготовку, два на переподключение, час на удаление, календарные значения сохранены', async t => {
+  const w = setup(t, { ROTATION_INTERVAL_H: '20', ROTATION_OVERLAP_H: '20', ROTATION_DAYS: '4', MIGRATE_KEEP_OLD_H: '6' });
+  const anchor = w.now();
+  assert.equal(w.config.migration.keepOldHours, 2);
+  assert.equal(w.next, anchor + 20 * HOUR);
+  assert.equal(w.orderAt, anchor + 19 * HOUR);
+  const end = anchor + 22 * HOUR;
+  w.state.set('rotation', { lastAt: anchor, server: { ...CANDIDATE, paidUntil: end } });
+  const { orderAt, next } = w.scheduler.timetable();
+  assert.equal(next, end - 3 * HOUR);
+  assert.equal(orderAt, end - 4 * HOUR);
+  w.setTime(orderAt - 1);
+  await w.scheduler.tick(UP);
+  assert.equal(w.calls.length, 0);
+  w.setTime(orderAt);
+  await w.scheduler.tick(UP);
+  assert.deepEqual(w.calls, [{ stage: 'prepare', at: next }]);
+  const job = w.storage.get('job');
+  w.storage.set('job', { ...job, phase: 'prepared', server: CANDIDATE, expiresAt: next + HOUR });
+  w.setTime(next - 1);
+  await w.newScheduler().tick(UP);
+  assert.equal(w.calls.length, 1);
+  w.setTime(next);
+  await w.newScheduler().tick(UP);
+  assert.deepEqual(w.calls.at(-1), { stage: 'finish', at: next });
+  assert.throws(() => loadConfig({ ...w.settings, ROTATION_INTERVAL_H: '21' }), /ROTATION_INTERVAL_H/);
+});
+
+test('режим 20h: поздний запуск не пропускает окно и не перезапускает неудачную попытку', async t => {
+  const w = setup(t, { ROTATION_INTERVAL_H: '20' });
+  w.setTime(w.next + 15 * 60000);
+  await w.scheduler.tick(UP);
+  assert.equal(w.calls.length, 1);
+  w.storage.set('job', { ...w.storage.get('job'), phase: 'failed' });
+  await w.newScheduler().tick(UP);
+  assert.equal(w.calls.length, 1);
+  assert.equal(w.scheduler.timetable().next, w.now() + 20 * HOUR);
+});
 
 function setup(t, env = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'dispatcher-planned-'));
@@ -63,6 +103,32 @@ test('планировщик: заказывает с начала окна, п�
   assert.deepEqual(w.calls.at(-1), { stage: 'finish', at: w.next });
   assert.equal(w.calls.length, 2);
   completed();
+});
+
+test('готовый VPS имеет приоритет при аварии и ждёт окончания порога до срока смены', async t => {
+  const w = setup(t, { ROTATION_INTERVAL_H: '20', EMERGENCY_AFTER_MIN: '15' });
+  w.setTime(w.orderAt);
+  await w.scheduler.tick(UP);
+  await setImmediate();
+  const job = { ...w.storage.get('job'), phase: 'prepared', server: CANDIDATE, expiresAt: w.next + 2 * HOUR };
+  w.storage.set('job', job);
+  const down = { status: 'down', since: w.orderAt + 5 * 60000 };
+  w.setTime(down.since + 15 * 60000 - 1);
+  assert.equal(await w.scheduler.tick(down), true);
+  w.setTime(w.now() + 1);
+  assert.equal(await w.scheduler.tick({ status: 'self-offline' }), true);
+  const noEmergency = w.newScheduler({ ...w.config, emergency: { ...w.config.emergency, enabled: false } });
+  assert.equal(await noEmergency.tick(down), true);
+  assert.equal(w.calls.length, 1);
+  assert.equal(await w.scheduler.tick(down), true);
+  assert.equal(w.storage.get('job').outageSince, down.since);
+  assert.deepEqual(w.calls.at(-1), { stage: 'finish', at: w.next });
+  w.storage.set('job', job);
+  w.setTime(w.next);
+  assert.equal(await noEmergency.tick({ status: 'self-offline' }), true);
+  assert.equal(w.calls.length, 2);
+  assert.equal(await noEmergency.tick({ status: 'down', since: w.next }), true);
+  assert.deepEqual(w.calls[2], { stage: 'finish', at: w.next }, 'в срок достаточно рабочего интернета диспетчера');
 });
 
 test('планировщик: учитывает существующий переезд, выключатель и режим хостера', async (t) => {

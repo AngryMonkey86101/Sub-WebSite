@@ -33,27 +33,35 @@ test('тариф: выбранный можно заказать — испол�
   assert.deepEqual(cloud.checked, ['7864']);
 });
 
-test('тариф: выбранный распродан — ближайший дороже в том же дата-центре, потом дешевле', async () => {
+test('замена Zomro в том же ДЦ — сначала по той же цене, затем от ближайшего дешевле до самого дешёвого, затем дороже', async () => {
   let cloud = cloudWith(['7864']);
+  cloud.tariffs = async () => [...LIST, T('7700', 0.36)];
   let r = await chooseTariff({ provider: 'zomro', cloud, settings });
   assert.equal(r.changed, true);
-  assert.equal(r.tariff.pricelist, '8100', '0.40 — ближайший дороже 0.36');
-  assert.equal(r.os, 'os-8100');
+  assert.equal(r.tariff.pricelist, '7700');
+  assert.equal(r.os, 'os-7700');
+  assert.deepEqual(cloud.checked, ['7864', '7700']);
   assert.match(r.skipped[0], /T7864 \(0\.36 EUR за день\) — Zomro: нет свободных мест/);
 
-  cloud = cloudWith(['7864', '8100', '7999']);
+  cloud = cloudWith(['7864']);
   r = await chooseTariff({ provider: 'zomro', cloud, settings });
-  assert.equal(r.tariff.pricelist, '7920', 'дороже нет — ближайший дешевле');
-  assert.deepEqual(cloud.checked, ['7864', '8100', '7999', '7920']);
+  assert.equal(r.tariff.pricelist, '7920');
+  assert.deepEqual(cloud.checked, ['7864', '7920']);
+
+  cloud = cloudWith(['7864', '7920', '7000']);
+  r = await chooseTariff({ provider: 'zomro', cloud, settings });
+  assert.equal(r.tariff.pricelist, '8100');
+  assert.deepEqual(cloud.checked, ['7864', '7920', '7000', '8100']);
   assert.ok(!cloud.checked.includes('8235'), 'другой дата-центр не трогаем');
 });
 
 test('смена тарифа: исключаем все копии фактически зависшего тарифа, даже если он сам был заменой', async () => {
   const cloud = cloudWith(['7864']);
   cloud.tariffs = async () => [...LIST, T('8100', 0.4)];
-  const r = await chooseTariff({ provider: 'zomro', cloud, settings, stalled: '8100' });
+  const r = await chooseTariff({ provider: 'zomro', cloud, settings, stalled: '8100',
+    blocked: new Map([['7920', 86400000], ['7000', 86400000]]) });
   assert.equal(r.tariff.pricelist, '7999');
-  assert.deepEqual(cloud.checked, ['7999']);
+  assert.deepEqual(cloud.checked, ['7864', '7999']);
   await assert.rejects(chooseTariff({ provider: 'zomro', cloud: cloudWith([], { fail: true }), settings, stalled: '8100' }), /ETIMEDOUT/);
 });
 
@@ -65,8 +73,8 @@ test('тариф: в дата-центре ничего нельзя — оши�
 test('тариф: UUID в настройках не даёт разрешения на оплату без образа в каталоге', async () => {
   let r = await chooseTariff({ provider: 'zomro', cloud: cloudWith([], { noImage: ['7864'] }), settings });
   assert.equal(r.changed, true);
-  assert.equal(r.tariff.pricelist, '8100');
-  r = await chooseTariff({ provider: 'zomro', cloud: cloudWith(['7864'], { noImage: ['8100'] }), settings });
+  assert.equal(r.tariff.pricelist, '7920');
+  r = await chooseTariff({ provider: 'zomro', cloud: cloudWith(['7864', '7920', '7000'], { noImage: ['8100'] }), settings });
   assert.equal(r.tariff.pricelist, '7999');
   assert.equal(r.os, 'os-7999');
 
@@ -85,10 +93,47 @@ test('тариф: при временной ошибке Zomro не выбира
   }
 });
 
+test('после срыва замены второй заказ снова проверяет настройку и сравнивает цены с ней', async () => {
+  const cloud = cloudWith([]);
+  const result = await chooseTariff({ provider: 'zomro', cloud, settings, stalled: '7920' });
+  assert.equal(result.changed, true);
+  assert.equal(result.os, 'os-7864');
+  assert.deepEqual(cloud.checked, ['7864']);
+  const sold = cloudWith(['7864']);
+  sold.tariffs = async () => [...LIST, T('7123', 0.35)];
+  const fallback = await chooseTariff({ provider: 'zomro', cloud: sold, settings, stalled: '7920' });
+  assert.equal(fallback.tariff.pricelist, '7123', 'сравниваем с 0.36 из настроек, а не с 0.31 неудачной замены');
+  assert.deepEqual(sold.checked, ['7864', '7123']);
+});
+
+test('если исходный тариф пропал или его цена неизвестна, из замен выбираем самую дешёвую с известной ценой', async () => {
+  for (const original of [[], [T('7864', null)]]) {
+    const cloud = cloudWith(['7864']);
+    cloud.tariffs = async () => [...original, T('8300', null), T('7999', 0.45), T('7920', 0.31)];
+    const result = await chooseTariff({ provider: 'zomro', settings, cloud });
+    assert.equal(result.tariff.pricelist, '7920');
+  }
+});
+
+test('блокировка действует на настройку, дубликаты и запасные тарифы, в том числе при сбое каталога', async () => {
+  const blocked = new Map(['7920', '7864', '8100', '7999'].map(id => [id, 86400000]));
+  const pick = (cloud, stalled) => chooseTariff({ provider: 'zomro', cloud, settings, blocked, stalled });
+  const cloud = cloudWith([]);
+  cloud.tariffs = async () => [...LIST, T('7920', 0.21)];
+  assert.equal((await pick(cloud)).tariff.pricelist, '7000');
+  assert.deepEqual(cloud.checked, ['7000']);
+  blocked.set('7000', 86400000);
+  await assert.rejects(pick(cloud), /исключён до/);
+  await assert.rejects(pick(cloud, '8100'), /исключён до/);
+  assert.deepEqual(cloud.checked, ['7000']);
+  await assert.rejects(chooseTariff({ provider: 'zomro', cloud: cloudWith([], { fail: true }), settings, blocked }), /ETIMEDOUT/);
+});
+
 test('тариф Aeza: выбранный продукт распродан — следующий в той же локации', async () => {
   const list = [
     { provider: 'aeza', datacenter: '5', datacenterName: 'Нидерланды', pricelist: '41', name: 'NLs-1', price: '0.01 EUR за час', perDay: 0.24 },
     { provider: 'aeza', datacenter: '5', datacenterName: 'Нидерланды', pricelist: '42', name: 'NLs-2', price: '0.02 EUR за час', perDay: 0.48 },
+    { provider: 'aeza', datacenter: '5', datacenterName: 'Нидерланды', pricelist: '40', name: 'NLs-0', price: '0.005 EUR за час', perDay: 0.12 },
     { provider: 'aeza', datacenter: '6', datacenterName: 'Германия', pricelist: '51', name: 'DEs-1', price: '0.01 EUR за час', perDay: 0.24 }
   ];
   const cloud = {

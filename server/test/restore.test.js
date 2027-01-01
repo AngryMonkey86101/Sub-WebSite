@@ -122,6 +122,40 @@ test('CLI restore-vpn: ключи сервера из бэкапа — в amnezi
   }
 });
 
+test('CLI verify-access: точные ключи и адреса, пауза, отозванные и незавершённые устройства', async () => {
+  const saved = { ...process.env };
+  Object.assign(process.env, {
+    PUBLIC_URL: 'https://m2pr7x.duckdns.org', AMNEZIA_API_URL: fake.url, AMNEZIA_API_KEY: API_KEY,
+    KEY_ENCRYPTION_KEY: randomBytes(32).toString('base64'), DB_PATH: join(dir, 'access.sqlite')
+  });
+  const lines = [];
+  const ips = 'peer-b\t10.8.1.3/32\npeer-a\t10.8.1.2/32\npeer-c\t(none)\npeer-d\t0.0.0.0/32\n';
+  const check = (allowedIps) => main(['verify-access'], {
+    out: line => lines.push(line),
+    stdin: Readable.from([Buffer.from(JSON.stringify({ wgConfig: AMNEZIA_JSON.amneziaWg3.wgConfig, allowedIps }))])
+  });
+  try {
+    const db = openDatabase(process.env.DB_PATH);
+    db.exec(`INSERT INTO members(id, code, role, device_limit, status, created_at) VALUES (1,'TEST','member',2,'active',1);
+      INSERT INTO devices(member_id, number, platform, protocol, created_at, revoked_at) VALUES (1,1,'ios','amneziawg3',1,2)`);
+    db.close();
+    await check(ips);
+    assert.match(lines[0], /Сверка доступа пройдена.*Устройств 0, ключей AmneziaWG 4/);
+    await assert.rejects(check(ips.replace('peer-a', 'peer-new')), /Отсутствует 1, лишних 1/);
+    await assert.rejects(check(ips.replace('peer-c', 'peer-new')), /Отсутствует 1, лишних 1/);
+    await assert.rejects(check(ips.replace('10.8.1.3', '10.8.1.2')), /изменились адреса/);
+    await assert.rejects(check(ips.replace('(none)', '10.8.1.4/32')), /изменились адреса/);
+    await assert.rejects(check(ips + 'peer-a\t10.8.1.2/32\n'), /разобрать/);
+    const issuing = openDatabase(process.env.DB_PATH);
+    issuing.exec("INSERT INTO devices(member_id, number, platform, protocol, created_at) VALUES (1,2,'ios','amneziawg3',3)");
+    issuing.close();
+    await assert.rejects(check(ips), /незавершённая выдача/);
+    assert.doesNotMatch(lines.join('\n'), /peer-|server-private-key|10\.8\.1/);
+  } finally {
+    process.env = saved;
+  }
+});
+
 // --- scripts/restore.sh ---
 
 const STUB = (body) => `#!/usr/bin/env bash\necho "$(basename "$0") $*" >> "$CALLS"\n${body}\nexit 0\n`;
@@ -176,6 +210,10 @@ case "$*" in
   "compose --ansi never exec -T portal node --disable-warning=ExperimentalWarning src/cli.js duckdns") echo "⚠️ Имя DuckDNS указывает не на этот сервер" ;;
   "exec amnezia-awg2 awg show awg0 public-key") echo "$FAKE_PUBLIC_KEY" ;;
   "exec amnezia-awg2 awg show awg0 peers") printf '%s\\n' \${FAKE_PEERS:-a b c d} ;;
+  "exec amnezia-awg2 awg show awg0 allowed-ips") printf 'peer-a\\t10.8.1.2/32\\npeer-b\\t10.8.1.3/32\\npeer-c\\t(none)\\npeer-d\\t0.0.0.0/32\\n' ;;
+  "compose --ansi never run --rm --no-deps -T portal node --disable-warning=ExperimentalWarning src/cli.js verify-access"*)
+    cat > "$OUT/verify.json"
+    if [ -n "\${MISSING_ACCESS:-}" ]; then echo "Ключ отсутствует" >&2; exit 1; fi ;;
   "volume inspect -f {{.Mountpoint}} family-vpn_data") mkdir -p "$OUT/volume"; echo "$OUT/volume" ;;
   "compose --ansi never run --rm --no-deps -T -u root"*)
     # база из бэкапа: что именно увидит контейнер в /restore
@@ -259,7 +297,10 @@ test('restore.sh: бэкап расшифрован, AmneziaWG с прежним
   // служба перезагрузки из бота поставлена на том портала
   assert.ok(existsSync(join(t.root, 'systemd', 'family-vpn-reboot.path')));
   assert.ok(existsSync(join(t.out, 'volume', 'reboot-enabled')));
-  assert.ok(indexOf(calls, /^systemctl enable --now family-vpn-reboot\.path$/) > indexOf(calls, /up -d portal$/));
+  assert.ok(indexOf(calls, /^systemctl enable --now family-vpn-reboot\.path$/) > indexOf(calls, /verify-access$/));
+  const check = JSON.parse(readFileSync(join(t.out, 'verify.json'), 'utf8'));
+  assert.equal(check.wgConfig, AMNEZIA_JSON.amneziaWg3.wgConfig);
+  assert.match(check.allowedIps, /peer-c\t\(none\)/);
 
   // база и ключи сервера — те, что в бэкапе
   assert.deepEqual(readFileSync(join(t.out, 'restored.sqlite')), t.sqlite);
@@ -274,6 +315,8 @@ test('restore.sh: бэкап расшифрован, AmneziaWG с прежним
     /^docker compose --ansi never up -d amnezia-api$/,
     /^docker compose --ansi never run --rm --no-deps -T portal node --disable-warning=ExperimentalWarning src\/cli\.js restore-vpn$/,
     /^docker restart amnezia-awg2$/,
+    /^docker exec amnezia-awg2 awg show awg0 allowed-ips$/,
+    /src\/cli\.js verify-access$/,
     /^docker compose --ansi never up -d portal$/,
     /src\/cli\.js duckdns --takeover$/,
     /^docker compose --ansi never up -d caddy$/
@@ -400,6 +443,18 @@ test('restore.sh: shellcheck без замечаний', { skip: spawnSync('shel
   assert.equal(res.status, 0, res.stdout.toString());
 });
 
+test('restore.sh --finish: ошибка сверки после перезапуска AWG останавливает запуск портала и перенос DNS', { skip: !HAS_AGE && 'нет программы age' }, () => {
+  const t = prepare('access-failure');
+  assert.equal(t.run(`${t.secret}\n`, ['--prepare']).status, 0);
+  const res = t.run(`${t.secret}\n`, ['--finish'], { MISSING_ACCESS: '1' });
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /Ключ отсутствует[\s\S]*Остановка на шаге «6\/7/);
+  assert.ok(!res.calls.some(c => /up -d (portal|caddy)|duckdns/.test(c)));
+  assert.ok(existsSync(join(t.app, '.prepared')));
+  assert.equal(existsSync(t.work), false);
+  assert.doesNotMatch(res.stdout + res.stderr, /server-private-key|peer-a/);
+});
+
 test('restore.sh --prepare / --finish: плановая смена — заранее AmneziaWG, после заморозки старого — портал и имена', { skip: !HAS_AGE && 'нет программы age' }, () => {
   const t = prepare('rotation');
   const keyFile = () => {
@@ -419,7 +474,7 @@ test('restore.sh --prepare / --finish: плановая смена — зара�
   assert.ok(calls.includes('docker compose --ansi never up -d amnezia-api'));
   assert.ok(calls.some((c) => /run --rm --no-deps -T portal node .*restore-vpn$/.test(c)), 'ключи VPN — разовым контейнером');
   assert.deepEqual(JSON.parse(readFileSync(join(t.out, 'restore-input.json'), 'utf8')), AMNEZIA_JSON);
-  for (const forbidden of [/up -d portal$/, /duckdns/, /up -d caddy/, /cli\.js restored$/, /run --rm --no-deps -T -u root/]) {
+  for (const forbidden of [/up -d portal$/, /duckdns/, /up -d caddy/, /cli\.js restored$/, /verify-access/, /run --rm --no-deps -T -u root/]) {
     assert.equal(indexOf(calls, forbidden), -1, `на подготовке нет ${forbidden}`);
   }
   assert.ok(existsSync(join(t.app, '.prepared')));
@@ -439,7 +494,7 @@ test('restore.sh --prepare / --finish: плановая смена — зара�
   assert.equal(indexOf(calls, /^apt-get update/), -1, 'программы уже стоят');
   assert.deepEqual(readFileSync(join(t.out, 'restored.sqlite')), t.sqlite, 'база — из финального бэкапа');
   assert.deepEqual(readFileSync(join(t.out, 'caddy.tar.gz')), caddyTar, 'сертификаты Caddy — со старого сервера');
-  const order = [/restore-vpn$/, /up -d portal$/, /duckdns --takeover$/, /caddy -c tar -xzf/, /up -d caddy$/].map((p) => indexOf(calls, p));
+  const order = [/restore-vpn$/, /verify-access$/, /up -d portal$/, /duckdns --takeover$/, /caddy -c tar -xzf/, /up -d caddy$/].map((p) => indexOf(calls, p));
   assert.ok(order.every((i) => i >= 0), JSON.stringify(order));
   assert.deepEqual([...order].sort((a, b) => a - b), order, 'сертификаты — до запуска Caddy, Caddy — после имён');
   assert.equal(existsSync(join(t.app, '.prepared')), false, 'отметка подготовки снята');

@@ -986,23 +986,42 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
   }
 
   const lastCheck = new Map();
+  const inFlight = new Map();
   let polling = false;
+  let stopping = false;
+
+  // После переезда стартовый опрос и повторная доставка уведомления могут
+  // прийти одновременно. Завершаем выдачу доступа один раз, включая resumeAfter.
+  function verifyPayment(paymentId) {
+    if (inFlight.has(paymentId)) return inFlight.get(paymentId);
+    // Снимок очереди мог устареть, пока ждали API для предыдущего заказа.
+    const order = q.byPayment.get(paymentId);
+    if (!order) return 'ignored';
+    lastCheck.set(order.id, now());
+    const task = checkPayment(order).finally(() => inFlight.delete(paymentId));
+    inFlight.set(paymentId, task);
+    return task;
+  }
+
+  async function stopPayments() {
+    stopping = true;
+    await Promise.allSettled(inFlight.values());
+  }
 
   // Раз в минуту (index.js): открытые платежи ЮKassa — на случай, если уведомление не дошло
   async function poll() {
-    if (!yookassa || polling) return;
+    if (!yookassa || polling || stopping) return;
     polling = true;
     try {
       for (const order of q.openPayments.all()) {
+        if (stopping) break;
         const age = now() - order.created_at;
-        if (age > PAYMENT_GIVE_UP) {
-          q.closePayment.run(order.id);
-          continue;
-        }
         if (now() - (lastCheck.get(order.id) ?? 0) < (age < POLL_FAST ? 0 : POLL_SLOW)) continue;
-        lastCheck.set(order.id, now());
         try {
-          await checkPayment(order);
+          const status = await verifyPayment(order.payment_id);
+          // Могли пересечь границу срока, пока бот был остановлен. Сначала
+          // убедимся, что деньги не получены. При сбое API проверим снова.
+          if (age > PAYMENT_GIVE_UP && status === 'pending') q.closePayment.run(order.id);
         } catch (err) {
           log.error(`Платёж заказа №${order.id} не проверен:`, err.message);
         }
@@ -1015,11 +1034,8 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
 
   // HTTP-уведомление ЮKassa: только номер платежа, остальное — запросом к API
   async function paymentNotice(paymentId) {
-    if (!yookassa || typeof paymentId !== 'string') return 'ignored';
-    const order = q.byPayment.get(paymentId);
-    if (!order) return 'ignored';
-    lastCheck.set(order.id, now());
-    return checkPayment(order);
+    if (!yookassa || stopping || typeof paymentId !== 'string') return 'ignored';
+    return verifyPayment(paymentId);
   }
 
   const renewButton = [[{ text: '🛒 Продлить', action: 'buy' }]];
@@ -1195,6 +1211,7 @@ function createShop({ db, config, portal, yookassa = null, returnUrl = () => con
     slotsOf,
     slotLines,
     poll,
+    stopPayments,
     paymentNotice,
     sweep,
     status,

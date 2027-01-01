@@ -27,7 +27,7 @@ function minutes(ms) {
   return m < 120 ? `${m} мин` : `${Math.floor(m / 60)} ч ${m % 60} мин`;
 }
 
-function createMonitor({ config, state, notify, fetch = globalThis.fetch, lookup = (host) => dnsLookup(host, { family: 4 }), now = () => Date.now(), log = console }) {
+function createMonitor({ config, state, notify, fetch = globalThis.fetch, lookup = (host) => dnsLookup(host, { family: 4 }), now = () => Date.now(), log = console, plannedStatus = () => null }) {
   // Свой интернет: хватит одного ответившего сайта (любой HTTP-ответ — связь есть)
   async function selfOnline() {
     for (const url of config.references) {
@@ -92,9 +92,13 @@ function createMonitor({ config, state, notify, fetch = globalThis.fetch, lookup
       Object.assign(next, { status: 'down', since, reason: result.reason, ip: result.ip ?? s.ip });
       if (!s.alerted && time - since >= config.alertAfter) {
         next.alerted = true;
+        const job = plannedStatus();
+        const ready = job?.phase === 'prepared' && job.expiresAt > time && config.rotation?.enabled && config.autoProviders.includes(job.server.provider);
         await notify(
           `🔴 Из РФ сервер недоступен ${minutes(time - since)}: ${result.reason}.${result.ip ? ` IP: ${result.ip}.` : ''} ` +
-            (config.emergency?.enabled
+            (ready
+              ? `Уже подготовлен VPS ${job.server.name}. Диспетчер использует его ${config.emergency?.enabled ? 'при аварии или по расписанию' : 'по расписанию'} без нового заказа.`
+              : config.emergency?.enabled
               ? `Если не вернётся, через ${minutes(Math.max(MIN, since + config.emergency.afterMin * MIN - time))} диспетчер сам переедет на новый сервер (аварийный переезд). Переехать сразу: bash ~/sub-website/dispatcher/menu.sh → «Переезд сейчас».`
               : 'Если и за границей он работает (проверка GitHub молчит) — вероятно, IP заблокирован. Переезд: на диспетчере bash ~/sub-website/dispatcher/menu.sh → «Переезд сейчас».')
         );
