@@ -12,9 +12,10 @@ const findRow = (rows, { datacenter, pricelist }) => rows.find(t => t.datacenter
 
 function validStats(data) {
   if (!Array.isArray(data?.rows) || !data.rows.every(validRow)) return false;
-  const { preferred } = data;
-  if (preferred === null) return true;
-  return validTariff(preferred) && id(preferred.configured) && findRow(data.rows, preferred)?.successes > 0;
+  const successful = t => validTariff(t) && findRow(data.rows, t)?.successes > 0;
+  const { preferred, lastSuccess } = data;
+  if (preferred !== null && (!successful(preferred) || !id(preferred.configured))) return false;
+  return lastSuccess == null || successful(lastSuccess);
 }
 
 // Пишет только процесс переезда под migration.lock. CLI читает тот же файл
@@ -24,9 +25,14 @@ function createTariffStats(dataDir, now = Date.now) {
   function read() {
     try {
       const data = JSON.parse(readFileSync(file, 'utf8'));
-      if (validStats(data)) return data;
+      if (validStats(data)) {
+        // Старый preferred остаётся только историей. При следующей записи обнуляем
+        // его и для старых версий диспетчера на случай отката.
+        const last = data.lastSuccess ?? data.preferred;
+        return { rows: data.rows, preferred: null, lastSuccess: last && { datacenter: last.datacenter, pricelist: last.pricelist } };
+      }
     } catch (err) {
-      if (err.code === 'ENOENT') return { rows: [], preferred: null };
+      if (err.code === 'ENOENT') return { rows: [], preferred: null, lastSuccess: null };
     }
     // Повреждение файла не должно разрешать повторную оплату заблокированного тарифа.
     throw new Error('Не удалось прочитать zomro-tariffs.json. Проверьте статистику тарифов Zomro.');
@@ -39,15 +45,14 @@ function createTariffStats(dataDir, now = Date.now) {
   }
 
   function snapshot(settings) {
-    const { rows, preferred } = read();
+    const { rows, lastSuccess } = read();
     const at = now();
     const blocked = new Map(rows.filter(t => t.datacenter === settings?.datacenter && t.blockedUntil > at)
       .map(t => [t.pricelist, t.blockedUntil]));
-    const matches = preferred && preferred.datacenter === settings?.datacenter && preferred.configured === settings?.pricelist;
     return {
       rows: rows.map(t => ({ ...t, blockedUntil: t.blockedUntil > at ? t.blockedUntil : 0 })),
       blocked,
-      preferred: matches && !blocked.has(preferred.pricelist) ? preferred.pricelist : null
+      lastSuccess
     };
   }
 
@@ -74,28 +79,29 @@ function createTariffStats(dataDir, now = Date.now) {
     return row;
   }
 
-  // Даже успешная сборка не меняет приоритет до переключения портала.
-  function prefer({ datacenter, pricelist, configured }) {
+  // Отмечаем успешный переезд только после проверки портала на новом IP.
+  function markSuccessful({ datacenter, pricelist }) {
     const data = read();
     const row = findRow(data.rows, { datacenter, pricelist });
-    if (!id(configured) || !row?.successes || row.blockedUntil > now()) return false;
-    data.preferred = { datacenter, pricelist, configured };
+    if (!row?.successes || row.blockedUntil > now()) return false;
+    data.lastSuccess = { datacenter, pricelist };
     save(data);
     return true;
   }
 
-  return { snapshot, built: record, failed: t => record(t, null), prefer };
+  return { snapshot, built: record, failed: t => record(t, null), markSuccessful };
 }
 
 function showTariffStats({ dataDir, zomro }, out, now) {
-  const { rows, preferred } = createTariffStats(dataDir, now).snapshot(zomro);
+  const { rows, lastSuccess } = createTariffStats(dataDir, now).snapshot(zomro);
   out('Zomro — статистика сборок при переездах');
+  if (zomro) out(`Тариф из настроек — ${zomro.pricelist}, ДЦ ${zomro.datacenter}. Проверяем первым, если нет блокировки.`);
+  if (lastSuccess) out(`Последний успешный переезд — тариф ${lastSuccess.pricelist}, ДЦ ${lastSuccess.datacenter}. На выбор тарифа не влияет.`);
   if (!rows.length) out('Пока нет завершённых сборок.');
   for (const t of rows.sort((a, b) => a.datacenter - b.datacenter || a.pricelist - b.pricelist)) {
     const seconds = t.successes ? Math.round(t.totalMs / t.successes / 1000) : null;
     const avg = seconds === null ? '—' : `${Math.floor(seconds / 60)} мин ${seconds % 60} с`;
-    const status = t.blockedUntil ? `исключён до ${msk(t.blockedUntil)}` :
-      t.datacenter === zomro?.datacenter && t.pricelist === preferred ? 'проверим первым' : 'без блокировки';
+    const status = t.blockedUntil ? `исключён до ${msk(t.blockedUntil)}` : 'без блокировки';
     out(`ДЦ ${t.datacenter}, тариф ${t.pricelist} — успешно ${t.successes}, неудачно ${t.failures}, среднее время успешной сборки ${avg}, ${status}`);
   }
   return 0;

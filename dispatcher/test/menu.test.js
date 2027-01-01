@@ -84,7 +84,7 @@ case "$*" in
   *" src/cli.js available --provider "*) echo "Можно заказать ($*)" ;;
   *" src/cli.js tariff-check 8235 19 --provider zomro") printf 'ok${T}11111111-2222-4333-8444-555555555555${T}Ubuntu 24.04 x64\\n' ;;
   *" src/cli.js tariff --provider "*) echo "Тариф: из .env ($*)" ;;
-  *" src/cli.js tariff-stats") echo "ДЦ 17, тариф 7864 — успешно 1, неудачно 0, проверим первым" ;;
+  *" src/cli.js tariff-stats") echo "ДЦ 17, тариф 7864 — успешно 1, неудачно 0, без блокировки" ;;
   *" src/cli.js tariffs --provider "*) echo "Тарифы ($*)" ;;
   *" src/cli.js migrate-status") echo "Переездов ещё не было" ;;
   *" src/cli.js migrate-logs") echo "1. Переезд по команде" ;;
@@ -124,7 +124,7 @@ test('menu.sh: главное меню, экраны и возврат по Ente
 test('menu.sh: пункт 5 показывает статистику сборок Zomro вместе с выбранным тарифом', () => {
   const res = setup('stats').run('5\n\n0\n');
   assert.equal(res.status, 0, res.err);
-  assert.match(res.out, /Тариф: из \.env[\s\S]*ДЦ 17, тариф 7864 — успешно 1, неудачно 0, проверим первым/);
+  assert.match(res.out, /Тариф: из \.env[\s\S]*ДЦ 17, тариф 7864 — успешно 1, неудачно 0, без блокировки/);
   assert.equal(res.calls.filter(c => c.endsWith('tariff-stats')).length, 1);
 });
 

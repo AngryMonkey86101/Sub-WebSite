@@ -338,12 +338,13 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
         // выбранный тариф сейчас заказать нельзя — следующий по цене в том же дата-центре
         let extra = {};
         let price;
-        const { blocked, preferred } = name === 'zomro' ? stats.snapshot(settings) : {};
+        const { blocked } = name === 'zomro' ? stats.snapshot(settings) : {};
+        if (name === 'zomro') journal.write(`Zomro — тариф из настроек ${settings.pricelist}, ДЦ ${settings.datacenter}`);
         for (const [id, until] of blocked ?? []) {
           journal.write(`Zomro — тариф ${id} в ДЦ ${settings.datacenter} исключён до ${msk(until)}`);
         }
         if (typeof cloud.tariffs === 'function' && typeof cloud.check === 'function') {
-          const pick = await chooseTariff({ provider: name, cloud, settings, stalled, blocked, preferred });
+          const pick = await chooseTariff({ provider: name, cloud, settings, stalled, blocked });
           price = pick.tariff?.termPrice;
           if (pick.warning) say(`  ⚠ ${NAMES[name]}: ${pick.warning}`);
           if (name === 'zomro' && pick.os) extra.os = pick.os;
@@ -352,13 +353,10 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
             const t = pick.tariff;
             extra = { [name === 'aeza' ? 'product' : 'pricelist']: t.pricelist, ...(pick.os ? { os: pick.os } : {}) };
             if (stalled) {
+              if (pick.skipped.length) journal.write(`Zomro — при подборе замены пропущены тарифы: ${pick.skipped.join('; ')}`);
               const change = `Zomro: меняю тариф ${stalled} на ${t.pricelist} (${t.name}, ${t.price}) в том же дата-центре. Заказ ${count + 1} из ${MAX_MIGRATION_ORDERS}.`;
               say(change);
               await notify(`⚠️ ${change} Настройки остаются прежними.`);
-            } else if (pick.remembered) {
-              const message = `Zomro: беру тариф последнего успешного переезда ${t.pricelist} (${t.name}, ${t.price}). В настройках остаётся ${settings.pricelist}.`;
-              say(message);
-              await notify(`ℹ️ ${message}`);
             } else {
               const reason = pick.skipped.join('; ') || 'нет в каталоге';
               say(`  Выбранный тариф у ${NAMES[name]} сейчас заказать нельзя (${reason}) — заказываю ${t.name} (${t.price}) в том же дата-центре`);
@@ -417,7 +415,7 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
           const end = firstDeadline(server, server.orderedAt);
           journal.write(`Zomro VPS ${server.id} — ${server.paidUntil ? 'оплачен до ' + msk(server.paidUntil) : 'срок оплаты не получен'}; предел для планирования ${msk(end)}`);
           const duration = Math.max(0, now() - buildStarted);
-          server.zomroTariff = { datacenter: settings.datacenter, pricelist: tariff, configured: settings.pricelist };
+          server.zomroTariff = { datacenter: settings.datacenter, pricelist: tariff };
           saveStats(() => stats.built(server.zomroTariff, duration));
           journal.write(`Zomro — тариф ${tariff}, VPS ${server.id} получил IPv4 за ${Math.round(duration / 1000)} с`);
         }
@@ -716,8 +714,8 @@ function createMigration({ config, keys, state, plannedState, clouds = {}, backu
       phase('done', { finishedAt: now() });
       if (finishPlanned) savePlan({ phase: 'done' });
       const tariff = finishPlanned ? job.zomroTariff : server.zomroTariff;
-      if (reachable && server.provider === 'zomro' && tariff && saveStats(() => stats.prefer(tariff))) {
-        journal.write(`Zomro — запомнил тариф ${tariff.pricelist} в ДЦ ${tariff.datacenter} для следующего переезда`);
+      if (reachable && server.provider === 'zomro' && tariff && saveStats(() => stats.markSuccessful(tariff))) {
+        journal.write(`Zomro — переезд завершён на тарифе ${tariff.pricelist} в ДЦ ${tariff.datacenter}. Тариф из настроек — ${config.zomro.pricelist}.`);
       }
       say(`✓ Переезд закончен за ${elapsed()}. ${oldNote}`);
       await notify(`✅ Переезд ${reason} закончен за ${elapsed()}: ${config.portalHost} → ${server.ip} (${server.name}).${reachable ? '' : ' ⚠️ Из РФ новый сервер пока не виден — проверьте через 15 минут.'} Семье: выключить и включить VPN. ${oldNote}`);
