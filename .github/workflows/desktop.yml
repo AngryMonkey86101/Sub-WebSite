@@ -44,13 +44,19 @@ jobs:
         run: npm run smoke
       - name: Electron smoke test (Linux)
         if: runner.os == 'Linux'
-        run: xvfb-run -a npm run smoke
+        run: |
+          node node_modules/electron/install.js
+          sudo chown root:root node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+          xvfb-run -a npm run smoke
       - run: npm exec -- electron-forge make
       - name: Verify Linux output
         if: runner.os == 'Linux'
         run: |
           dpkg-deb --info out/make/deb/x64/*.deb
           rpm -qip out/make/rpm/x64/*.rpm
+          dpkg-deb -c out/make/deb/x64/*.deb | grep chrome-sandbox
+          rpm -qlvp out/make/rpm/x64/*.rpm | grep chrome-sandbox
       - name: Windows installer
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
