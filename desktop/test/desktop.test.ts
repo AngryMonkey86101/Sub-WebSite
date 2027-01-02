@@ -126,8 +126,8 @@ test('Числовые показатели и полный сценарий bas
   const dir=temp(t);
   writeFileSync(join(dir,'state.json'),JSON.stringify({startedAt:Date.now()}));
   const r=spawnSync('bash',['-s'],{
-    cwd:resolve('../dispatcher'),env:{...process.env,PORTAL_HOST:'portal.nomad.example',DATA_DIR:dir},
-    input:'docker() { if [[ $1 == ps ]]; then echo 000000000001; elif [[ $1 == exec ]]; then node --input-type=module; else return 1; fi; }\n'+
+    cwd:resolve('../dispatcher'),env:{...process.env,PORTAL_HOST:'portal.nomad.example',DATA_DIR:dir,TEST_NODE:process.execPath},
+    input:'docker() { if [[ $1 == ps ]]; then echo 000000000001; elif [[ $1 == exec ]]; then "$TEST_NODE" --input-type=module; else return 1; fi; }\n'+
       read('src/host.sh')+'\n'+read('src/dispatcher.sh')+'\n'+read('src/snapshot.mjs')+'\nNOMAD_SNAPSHOT\n',
     encoding:'utf8'
   });

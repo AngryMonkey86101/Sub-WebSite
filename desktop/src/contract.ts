@@ -42,7 +42,7 @@ export const Snapshot = z.strictObject({
   migration: z.strictObject({ phase, at: ts, kind, order: z.number().nullable(), tariff: id, ip, attention: z.boolean(), planned: phase, plannedAt: ts }),
   tariff: id, dc: id, entries: z.array(z.strictObject({ provider: provider.nullable(), id,
     purpose: z.enum(['old','test','pending','migration','manual']).nullable(), until: ts, paid: ts, requested: ts, building: z.boolean()
-  })).max(200), count: z.number().int().nonnegative(),
+  })).max(200), count: z.number().int().nonnegative(), queueCount: z.number().int().nonnegative(),
   history: z.array(z.strictObject({ id: z.string().regex(/^\d{13}$/), kind,
     events: z.array(z.strictObject({ at: z.number(), title: z.string().max(100) })).max(60), shortened: z.boolean()
   })).max(10)

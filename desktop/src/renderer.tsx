@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, ArrowLeftRight, Box, CalendarDays, CheckCircle2, ChevronRight, CircleAlert,
   CircleHelp, Clock3, Cpu, Database, Eye, Globe2, History, Info, LayoutGrid, ListChecks, LockKeyhole,
-  LogOut, Plus, RefreshCw, Server, ShieldCheck, Wallet, X } from 'lucide-react';
+  LogOut, Plus, RefreshCw, Server, ShieldCheck, Wallet } from 'lucide-react';
 import type { Reading, Role, Snapshot, Metrics } from './contract';
 import { demo, samples } from './demo';
 import { duration, health, phaseNames, stage, stamp, time } from './format';
@@ -77,7 +77,7 @@ function HostCard({ data, role, points, address, error, connect, busy }: {
       <Graph role={role} points={points}/>
       <div className="grid meters">{meter('Память',m.ram-m.available,m.ram)}{meter('Диск /',m.used,m.disk)}</div>
       <div className="split foot"><small><Clock3/> В работе · {duration(m.uptime)}</small>
-        {error?<button className="link" disabled={busy} onClick={connect}>Подключиться</button>:<small>Опрос каждые 30 с</small>}</div>
+        {error?<button className="link" disabled={busy} onClick={connect}>Подключиться</button>:<small>Замер · {time(m.at)}</small>}</div>
     </>:<div className="empty">
       <Activity/><h3>Показатели сервера</h3><p>Загрузка CPU, память, диск и время работы доступны по SSH к этому VPS.</p>
       <button disabled={!address||busy} onClick={connect}><Plus/>Подключить VPN-сервер</button>
@@ -160,8 +160,8 @@ function Orders({s}:{s: Snapshot}) {
 function SummaryOrders({s}:{s:Snapshot}) {
   return <section className="panel">
     {row('Баланс Zomro',money(s))}{row('Проверен',stamp(s.balance.at))}
-    {row('Базовый тариф и дата-центр',[s.tariff,s.dc].join(' / '))}
-    {row('В очереди на удаление',s.entries.filter(e=>e.purpose==='manual').length)}
+    {row('Базовый тариф и дата-центр',s.tariff ? [s.tariff,s.dc].join(' / ') : '—')}
+    {row('В очереди на удаление',s.queueCount)}
   </section>;
 }
 function Backup({s, now}: {s: Snapshot; now: number}) {
@@ -261,7 +261,7 @@ function Dashboard() {
         {(i===0||i===3||i===5)&&<div className="caption">{i===0?'Мониторинг':i===3?'Ресурсы':'Приложение'}</div>}
         <button aria-current={page===i?'page':undefined} onClick={()=>navigate(i)}><Icon/>{label}</button>
       </div>)}</nav>
-      <div className="sidefoot"><div><Eye/> Только просмотр</div>
+      <div className="sidefoot"><div><Clock3/> Время по Москве</div>
         <button data-version title="О приложении" onClick={()=>navigate(5)}><Box/> Версия {version}</button>
       </div>
     </aside>
@@ -276,7 +276,7 @@ function Dashboard() {
       </div></header>
       <main>
         <div className="heading split"><div><h1>{pages[page][1]}</h1>
-          <small>{s.portal} · Снимок в {time(hosts.dispatcher.metrics.at)} МСК</small></div>
+          <small>{s.portal} · {stamp(hosts.dispatcher.metrics.at)} МСК</small></div>
           <span className={'badge '+(stale?'neutral':'')}><Eye/>{stale?'Снимок устарел':'Только чтение'}</span>
         </div>
         {notice && <Note bad>{notice}</Note>}

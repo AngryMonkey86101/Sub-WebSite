@@ -12,7 +12,7 @@ const snapshot: Snapshot = {
     next: ago(-2), order: ago(-1), paid: ago(-5), emergency: true, after: 15, providers: ['zomro', 'aeza'] },
   migration: { phase: 'done', at: ago(18), kind: 'Плановый', order: 1, tariff: '7864',
     ip: '198.51.100.41', attention: false, planned: 'done', plannedAt: ago(18) },
-  tariff: '7864', dc: '17', count: 1,
+  tariff: '7864', dc: '17', count: 1, queueCount: 1,
   entries: [{ provider: 'zomro', id: '9000014', purpose: 'manual', until: ago(37), paid: ago(14),
     requested: null, building: true }],
   history: [18, 38, 58, 78].map((n, i) => ({

@@ -112,5 +112,5 @@ console.log(JSON.stringify({
   entries: entries.slice(0, 200).map(e => ({ provider: cloud(e.provider), id: id(e.id),
     purpose: oneOf(e.purpose, 'old test pending migration manual'), until: num(e.until), paid: num(e.paidUntil),
     requested: num(e.deleteRequestedAt), building: e.status === 'building' })),
-  count: entries.length, history: history()
+  count: entries.length, queueCount: entries.filter(e => e.purpose === 'manual').length, history: history()
 }));
