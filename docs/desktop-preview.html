@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Nomad VPN · Макет панели управления</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#17263d;--muted:#5e6f84;--edge:#dfe6ee;--bg:#f4f7fb;--teal:#007b70;--nav:#142237;--green:#06765d;--blue:#3467c9;--orange:#965514}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 "Segoe UI",Inter,Arial,sans-serif;font-variant-numeric:tabular-nums}
+button{color:inherit;font:inherit;font-weight:600;cursor:pointer;background:white;padding:9px 14px;border:1px solid #d5dee9;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:background .15s,color .15s}
+button:hover:not(:disabled){background:#e8eff6}button:focus-visible{outline:3px solid #48acff;outline-offset:3px}button:disabled{opacity:.52;cursor:not-allowed}
+.primary{color:white;background:var(--teal);border-color:transparent}.primary:hover:not(:disabled){background:#065f59}
+.link{border:0;background:none;color:var(--teal);padding:5px 7px}.sm{font-size:13px;padding:6px 11px}
+svg{display:block}.icon{width:19px;height:19px;flex-shrink:0;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+h1,h2,h3,p{margin:0}h1{font-size:29px;letter-spacing:-.8px;line-height:1.26}h2{font-size:18px;line-height:1.32;letter-spacing:-.3px}h3{font-size:15px}
+small,.small{font-size:12px}small,.hint{color:var(--muted)}.hint{margin-top:5px;font-size:13px}
+.row,.split,.brand,.side nav button,.badge{display:flex;align-items:center;gap:10px}.split{justify-content:space-between}.wrap{flex-wrap:wrap}
+.side{background:var(--nav);color:#eaf3ff;width:220px;position:fixed;inset:0 auto 0 0;padding:27px 15px;display:flex;flex-direction:column;overflow:auto}
+.brand{font-size:20px;letter-spacing:-.4px;font-weight:700;padding:0 10px 24px}.brand span{color:#69ddc9;font-weight:600}.brand svg{width:35px;height:35px}
+.navTitle{margin:23px 13px 10px;font-size:10px;letter-spacing:1.7px;font-weight:700;color:#94a9c5;text-transform:uppercase}
+.side nav button{width:100%;text-align:left;justify-content:flex-start;background:none;color:#b9c9de;border:0;gap:13px;font-weight:500;margin:3px 0;padding:12px 14px}
+.side nav button:hover:not(:disabled){background:#213652;color:white}.side nav button[aria-current=page]{background:#24404f;color:#91f0dc;font-weight:600;box-shadow:inset 3px 0 #46ceaf}
+.foot{margin-top:auto;padding:20px 11px 0;color:#a6bad2;font-size:12px}.foot strong{display:block;color:white;margin:6px 0;font-size:14px}
+.shell{margin-left:220px}.top{background:white;border-bottom:1px solid var(--edge)}.top>div,main{max-width:1460px;margin:auto;padding:0 clamp(20px,3vw,48px)}
+.top>div{min-height:73px;padding-block:12px}.demo{font-weight:600;color:#805113;font-size:13px}.demo .icon{color:#b57a23}
+.segments{display:inline-flex;gap:3px;padding:4px;background:#edf2f7;border-radius:10px;max-width:100%;flex-wrap:wrap}
+.segments button{background:transparent;border:0;color:#576981;font-size:13px;padding:7px 12px;border-radius:7px}
+.segments button[aria-pressed=true]{color:var(--ink);background:white;box-shadow:0 1px 5px #1527441a}
+main{padding-block:29px 40px}.pageHead{margin-bottom:23px}.grid,.stack{display:grid;gap:18px}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.stack>*{min-width:0}
+.panel{padding:21px 23px;background:#fff;border:1px solid var(--edge);border-radius:16px;box-shadow:0 3px 7px #132f5004;min-width:0}
+.summary{display:grid;grid-template-columns:repeat(4,1fr);padding:18px 0}.summary article{padding:0 22px;display:grid;gap:3px}.summary article+article{border-left:1px solid var(--edge)}
+.summary b{font-size:21px;letter-spacing:-.5px}.summary .row{color:var(--muted);gap:7px;font-size:13px}.summary .icon{width:16px;height:16px}
+.good{color:var(--green)}.badge{display:inline-flex;gap:6px;white-space:nowrap;background:#e2f6ef;color:var(--green);font-size:12px;padding:4px 10px;border-radius:20px;font-weight:600}
+.badge:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.wait{color:var(--orange);background:#fff1d9}.info{color:#2255b2;background:#e6eeff}.grey{background:#edf1f6;color:#536780}
+.box{width:42px;height:42px;display:grid;place-items:center;flex-shrink:0;border-radius:12px;background:color-mix(in srgb,var(--accent,#007b70) 10%, white);color:var(--accent,var(--teal))}.box .icon{width:23px;height:23px}
+.hostTitle{gap:12px}.hostTitle small{display:block;padding-top:3px}.stats{padding-top:20px}.number{font-size:21px;font-weight:700;letter-spacing:-.4px}.plot{width:100%;height:90px;margin:6px 0 4px;overflow:visible}
+.usage{gap:22px;margin-top:18px}.usage b{font-size:12px}.usage .split{gap:4px}.meter{height:6px;background:#eaf0f6;border-radius:5px;margin-top:8px;overflow:hidden}.meter div{height:100%;background:var(--accent,var(--teal));border-radius:inherit}
+.bottom{margin:18px -23px -17px;padding:12px 17px 11px 23px;border-top:1px solid #edf1f7}
+.logrow{display:flex;align-items:flex-start;gap:11px;padding:13px 0}.logrow+.logrow{border-top:1px solid #edf1f7}.logrow:last-child{padding-bottom:0}.logrow .icon{color:var(--green);margin-top:2px}.logrow span{flex:1}
+.notice{padding:14px 18px;font-size:13px;display:flex;gap:11px;align-items:flex-start;border-radius:11px;margin-bottom:19px}
+.note{padding:14px 16px;border-radius:10px;font-size:13px;background:#eff5fa;color:#425874}
+.timeline{list-style:none;padding:0;margin:20px 0 0}.timeline li{display:flex;align-items:flex-start;gap:12px;min-height:55px;position:relative}.timeline li:not(:last-child):before{content:"";position:absolute;top:24px;bottom:0;left:11px;border-left:2px solid #e1e9f1}
+.step{z-index:1;display:grid;place-items:center;border-radius:50%;width:24px;height:24px;flex-shrink:0;font-size:12px;font-weight:700}.complete{color:white;background:var(--green)}.current{background:var(--blue);color:white;box-shadow:0 0 0 4px #e6eeff}
+.timeline li:last-child{min-height:30px}.timeline small{display:block}.kv{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:12px 0;border-bottom:1px solid #edf1f7}.kv span{color:var(--muted)}.kv b{text-align:right;overflow-wrap:anywhere}
+.console{font:13px/1.85 Consolas,monospace;color:#d4e5f9;background:#15263d;border-radius:10px;padding:16px;margin:12px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}.console span{color:#74dfca}
+.form{display:grid;gap:17px;margin-top:19px}.field{display:grid;gap:6px;color:var(--muted);font-size:13px}.mock{font:14px/1.5 Consolas,monospace;border:1px solid var(--edge);border-radius:8px;padding:10px;background:#f5f8fb;color:#3d5067;overflow-wrap:anywhere}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;margin-top:16px}th,td{text-align:left;padding:14px 12px;border-bottom:1px solid #e6ebf2}th{font-size:12px;background:#f4f7fa;color:var(--muted)}td:last-child,th:last-child{text-align:right}tr:last-child td{border-bottom:0}td small{display:block;margin-top:3px}
+dialog{border:none;border-radius:16px;color:var(--ink);width:min(450px,92vw);padding:24px;box-shadow:0 22px 65px #0e234139}dialog::backdrop{background:#0c1b3199}dialog h2{margin-bottom:15px}dialog .note{margin:15px 0}.actions{display:flex;gap:9px;justify-content:flex-end;flex-wrap:wrap;margin-top:22px}
+@media(max-width:1130px){.side{width:190px;padding:20px 10px}.shell{margin-left:190px}.summary article{padding:0 14px}.summary b{font-size:18px}.panel:not(.summary){padding:17px}.bottom{margin-inline:-17px;padding-left:17px}.usage{gap:12px}.usage .split{flex-wrap:wrap}.scenario{display:none}.hostTitle h2{font-size:16px}}
+@media(max-width:930px){.side{position:static;width:auto;padding:14px 16px 10px}.brand{padding:0 0 10px;font-size:18px}.brand svg{height:28px;width:28px}.foot,.navTitle{display:none}.side nav{display:flex;overflow:auto;gap:5px}.side nav button{width:auto;white-space:nowrap;padding:9px 12px;gap:6px}.shell{margin-left:0}.top>div{min-height:60px}.pageHead{margin-bottom:17px}main{padding-block:20px}.grid,.stack{gap:12px}}
+@media(max-width:720px){.grid:not(.usage){grid-template-columns:1fr}.summary{grid-template-columns:repeat(2,1fr);row-gap:15px}.summary article:nth-child(3){border:0}.top>div,main{padding-inline:13px}h1{font-size:24px}.segments button{padding:7px 9px}.scenario{display:none}.panel:not(.summary){padding:15px}.bottom{margin-inline:-15px;padding-left:15px}.hostTitle{gap:8px}.box{width:36px;height:36px}.notice{margin-bottom:13px}}
+</style>
+</head>
+<body>
+<aside class="side">
+<div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#56dfc2"/><path d="M9 29V11l11 12V11l11 12v6L20 17v12L9 17" stroke="#142237" stroke-linejoin="round" fill="none" stroke-width="3.6"/></svg><div>Nomad <span>VPN</span></div></div>
+<nav id="nav" aria-label="Разделы"></nav>
+<div class="foot"><strong>Локальный макет</strong>Без подключения к VPS.<br>Изменения до перезагрузки.</div>
+</aside>
+<div class="shell">
+<div class="top"><div class="split wrap"><div class="demo row" id="demo"></div><div class="row"><small class="scenario">Сценарий</small><div id="scenes"></div></div></div></div>
+<main id="main"></main>
+</div>
+<dialog id="dialog" aria-labelledby="modalHeading"></dialog>
+<noscript>Для просмотра макета включите JavaScript. Интернет не нужен.</noscript>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const paths={
+ home:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+ add:'M12 5v14M5 12h14', move:'M3 7h17l-4-4M21 17H4l4 4', server:'M3 3h18v7H3z M3 14h18v7H3z M6 6.5h1M6 17.5h1',
+ chip:'M5 5h14v14H5z M9 9h6v6H9z M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3',
+ globe:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M2 12h20M12 2c-6 6-6 14 0 20 6-6 6-14 0-20',
+ shield:'M12 2L3 6v5c0 6 6 10 9 11 3-1 9-5 9-11V6z M8 12l3 3 5-6',
+ wallet:'M20 6H5a2 2 0 0 1 0-4h13v4M3 4v15c0 1 1 2 2 2h15V6M20 11h-5v5h5',
+ people:'M16 21v-3a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v3M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0M17 3a4 4 0 0 1 0 8M18 14a5 5 0 0 1 4 5v2',
+ clock:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2',
+ done:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M7 12l3 3 7-7',
+ data:'M4 6a8 3 0 1 1 16 0 8 3 0 1 1-16 0M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0',
+ info:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v6M12 7h.01',
+ next:'M9 5l7 7-7 7', activity:'M2 12h5l3-9 4 18 3-9h5'
+};
+const icon=k=>`<svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><path d="${paths[k]}"/></svg>`;
+const screens=[['home','Обзор'],['move','Переезды'],['data','Бэкапы'],['wallet','Тарифы'],['people','Подписки'],['add','Установка']];
+const names={home:'Обзор серверов',move:'Переезды',data:'Резервные копии',wallet:'Тарифы Zomro',people:'Подписки',add:'Подключение VPS'};
+const state={screen:'home',scene:0,role:0,mode:0,auth:0,stage:0,tariff:1,filter:0,extra:false};
+const hosts=[
+ {name:'Диспетчер',ip:'192.0.2.18',dns:'control.nomad.example',location:'Москва',ico:'server',color:'#3261c8',ram:38,total:2,disk:27,drive:30,up:'18 д 4 ч',points:[9,10,8,7,9,13,13,12,16,19,14,12,12,7,8,10,11,9,12,13,13,14,10,9,12,13,14,12,18,21,15,12,11,9,11,12,14]},
+ {name:'VPN-сервер',ip:'198.51.100.41',dns:'portal.nomad.example',location:'Амстердам',ico:'shield',color:'#008e7c',ram:56,total:4,disk:41,drive:60,up:'19 ч',points:[14,21,19,17,26,24,28,31,42,37,35,26,30,27,19,22,28,31,36,33,28,31,36,40,47,51,43,33,27,31,27,32,34,41,38,34,32]}
+];
+const tariffs=[['7920','Blitz Intel','0,31'],['7864','Starter AMD','0,36'],['7752','Essential Intel','0,41'],['7871','Optimal AMD','0,62']];
+const clients=[['Профиль 01','2 из 3','02 июня'],['Профиль 02','1 из 1','15 мая'],['Профиль 03','0 из 2','10 мая']];
+const badge=(label,cls='')=>`<span class="badge ${cls}">${label}</span>`;
+const kv=(name,value)=>`<div class="kv"><span>${name}</span><b>${value}</b></div>`;
+const btn=(action,text,cls='',disabled=false)=>`<button data-action="${action}" class="${cls}" ${disabled?'disabled':''}>${text}</button>`;
+const segments=(field,items,label)=>`<div class="segments" role="group" aria-label="${label}">${items.map((v,i)=>`<button data-action="${field}:${i}" aria-pressed="${state[field]===i}">${v}</button>`).join('')}</div>`;
+const stale=()=>state.scene===2, moving=()=>state.scene===1, busy=()=>state.scene!==0;
+const clock=()=>['14:40','16:42','14:47'][state.scene], observed=()=>stale()?'14:40':clock();
+const activity=(time,message,key='done')=>`<div class="logrow">${icon(key)}<span>${message}</span><small>${time}</small></div>`;
+const table=(heads,rows)=>`<div class="scroll"><table><thead><tr>${heads.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+function plot(item,index){
+ const points=item.points.map((v,i)=>[i*400/(item.points.length-1),85-v*1.35]);
+ const line=points.map(([x,y],i)=>`${i?'L':'M'}${x.toFixed(1)} ${y.toFixed(1)}`).join(' ');
+ return `<svg class="plot" role="img" aria-label="Загрузка процессора за час, от 0 до 60 процентов" viewBox="0 0 400 88" preserveAspectRatio="none">
+ <defs><linearGradient id="tint${index}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="var(--accent)" stop-opacity=".22"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".025"/></linearGradient></defs>
+ <path d="M0 5H400M0 45H400M0 85H400" stroke="#e0e7f0" stroke-dasharray="4 4"/>
+ <path d="${line}L400 85H0Z" fill="url(#tint${index})"/><path d="${line}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+ <circle cx="400" cy="${points.at(-1)[1]}" r="3.5" fill="var(--accent)" stroke="white" stroke-width="1.5"/></svg>`
+}
+const sizeGb=n=>n.toLocaleString('ru-RU',{maximumFractionDigits:2});
+const meter=(title,p,total)=>`<div><div class="split"><small>${title}</small><b>${sizeGb(total*p/100)} / ${total} ГБ · ${p}%</b></div><div class="meter"><div style="width:${p}%"></div></div></div>`;
+function host(item,index){
+ return `<article class="panel" style="--accent:${stale()?'#8995a8':item.color}">
+ <div class="split wrap"><div class="row hostTitle"><div class="box">${icon(item.ico)}</div><div><h2>${item.name}</h2><small>${item.location} · ${item.ip}</small></div></div>${stale()?badge('Нет данных','grey'):moving()&&index?badge('Перенос','info'):badge('В сети')}</div>
+ <div class="split stats"><span class="row">${icon('chip')} Процессор</span><span class="number">${item.points.at(-1)}%</span></div>
+ ${plot(item,index)}<div class="split"><small>${moving()?'15:42':'13:40'}</small><small>${stale()?'Последний замер · ':''}${observed()} МСК</small></div>
+ <div class="grid usage">${meter('Память',item.ram,item.total)}${meter('Диск',item.disk,item.drive)}</div>
+ <div class="split bottom"><small>${stale()?'Снимок устарел на 7 мин':'В работе · '+item.up}</small>${btn('host:'+index,'Подробнее '+icon('next'),'link')}</div>
+ </article>`
+}
+function overview(){
+ const summary=[['globe','Портал из РФ',stale()?'Неизвестно':moving()?'Пауза':'Доступен',busy()?'Проверка отложена':'HTTP 200 · 48 мс'],
+ ['people','Активные профили',String(clients.length-1),'3 устройства за 3 мин'],
+ ['data','Бэкап',moving()?'16:41':'14:16','Проверен · 56 КБ'],
+ ['wallet','Баланс Zomro','4,28 €','На момент проверки']];
+ return `<section class="summary panel">${summary.map(([k,a,b,c],i)=>`<article><div class="row">${icon(k)}${a}</div><b class="${!i&&!busy()?'good':''}">${b}</b><small>${c}</small></article>`).join('')}</section>
+ <div class="grid">${hosts.map(host).join('')}</div>
+ <div class="grid"><section class="panel"><div class="split"><h2>Плановая смена</h2>${btn('go:move','Этапы '+icon('next'),'link')}</div>
+ <p class="hint">Каждые 20 часов · время московское</p>${kv('Заказ VPS','12 мая, 15:40')}${kv('Переключение','12 мая, 16:40')}${kv('Старый VPS оплачен до','12 мая, 21:40')}</section>
+ <section class="panel"><h2>События · 12 мая</h2><div class="hint">Время по Москве</div>
+ ${moving()?activity('16:42','Перенос подписок и ключей','move')+activity('16:41','Финальный бэкап проверен'):activity('14:40','Портал ответил из РФ')+activity('14:16','Резервная копия проверена')}
+ ${activity('14:05','Проверен баланс Zomro','wallet')}</section></div>`
+}
+const steps=(list,step)=>`<ol class="timeline">${list.map(([name,detail],i)=>`<li><span class="step ${i<step?'complete':i===step?'current':'grey'}">${i<step?'✓':i+1}</span><div><h3>${name}</h3><small>${detail}</small></div></li>`).join('')}</ol>`;
+function migration(){
+ const active=moving(), phase=stale()?-1:active?3:0;
+ const plan=[['Заказ сервера',active?'15:40 · ДЦ 17':'Запланирован на 15:40'],['Подготовка','Установка и проверка SSH'],['Заморозка портала','Остановка записей и финальный бэкап'],['Перенос данных','Проверка подписок и ключей'],['Переключение DNS','Проверка ответа портала из РФ'],['Подтверждение и уборка','Проверка бэкапа до удаления старого VPS']];
+ return `<div class="grid"><section class="panel"><div class="split wrap"><h2>Тёплый переезд</h2>${active?badge('Идёт перенос','info'):badge(stale()?'Статус неизвестен':'По расписанию','grey')}</div>
+ ${steps(plan,phase)}${btn('start','Смоделировать переезд','primary',busy())}</section>
+ <div class="stack"><section class="panel"><h2>Заказы</h2>${kv('Использовано',active?'1 из 2':'0 из 2')}${kv('Хостер','Zomro')}${kv('Тариф из настроек',tariffs[state.tariff][0])}${kv('Исходный VPS',hosts[1].ip)}${kv('Новый VPS',active?'203.0.113.22':'Не заказан')}</section>
+ <section class="panel"><h2>Журнал · МСК</h2><div class="console">${active?'<span>15:40</span> Заказ 1/2 принят\n<span>15:48</span> Новый VPS готов\n<span>16:40</span> Запись приостановлена\n<span>16:41</span> Бэкап проверен\n<span>16:42</span> Сверка ключей…':'<span>14:05</span> Баланс проверен\n<span>14:16</span> Архив проверен\n<span>14:40</span> Ожидание заказа'}</div></section></div></div>`
+}
+function backups(){
+ const times=moving()?['16:41','16:16','15:16','14:16']:['14:16','13:16','12:16','11:16'];
+ return `<section class="panel"><h2>Архивы на диспетчере</h2><div class="hint">Раз в час · хранение в зашифрованном виде</div>${table(['Создан, МСК','Тип','Размер','Проверка',''],times.map((time,i)=>`<tr><td>12 мая, ${time}</td><td>${moving()&&!i?'Финальный':'Плановый'}</td><td>${56-i} КБ</td><td>${badge('Проверен')}</td><td>${btn('archive:'+time.replace(':','.'),'Состав','sm')}</td></tr>`))}</section>`
+}
+function prices(){
+ return `<section class="panel"><div class="split wrap"><h2>Нидерланды · ДЦ 17</h2>${badge('Баланс 4,28 €','info')}</div>
+ <p class="hint">Замена по той же цене, затем дешевле и только потом дороже. Не более двух заказов на переезд.</p>
+ ${table(['Тариф','За сутки','Состояние','Следующий переезд'],tariffs.map(([id,n,p],i)=>`<tr><td><strong>${n}</strong><small>${id}</small></td><td>${p} €</td><td>${!i?badge('Исключён до 13 мая','wait'):badge('Доступен')}</td><td>${i===state.tariff?'<b class="good">Выбран</b>':btn('choose:'+i,'Выбрать','sm',busy()||!i)}</td></tr>`))}
+ </section><div class="note">При сбое сборки тариф пропускается 24 часа. Изменение настройки не запускает покупку VPS.</div>`
+}
+function subs(){
+ return `<section class="panel"><div class="split wrap"><h2>Профили</h2>${segments('filter',['Все','Активны','Истекли'],'Статус подписок')}</div>
+ ${table(['Профиль','Устройства','Действует до','Состояние',''], clients.map(([name,qty,until],i)=>{
+ const expired=i===2;
+ if(state.filter&&state.filter!==(expired?2:1))return '';
+ return `<tr><td><b>${name}</b></td><td>${qty}</td><td>${i===1&&state.extra?'14 июня':until}</td><td>${expired?badge('Истекла','grey'):badge('Активна')}</td><td>${btn('person:'+i,'Карточка','sm')}</td></tr>`
+ }))}</section><div class="note">Данные обезличены. В макете можно продлить подписку «Профиль 02» на 30 дней.</div>`
+}
+const field=(key,text)=>`<div class="field">${key}<span class="mock">${text}</span></div>`;
+function setup(){
+ const i=state.stage, item=hosts[state.role], mode=['Установка','Подключение','Восстановление'][state.mode];
+ const wizard=[['Роль и сценарий','Выбор назначения VPS'],['Доступ по SSH','Проверка адреса и ключа хоста'],['Проверка','Сводка перед запуском'],['Результат','Проверка сервисов']];
+ const pages=[
+ `<div><h3>Назначение</h3><p class="hint">Один мастер для двух ролей</p></div>${segments('role',hosts.map(h=>h.name),'Роль сервера')}<h3>Сценарий</h3>${segments('mode',['Новый VPS','Уже установлен','Из копии'],'Сценарий установки')}<div class="note">${state.mode===2?'Выберем зашифрованную копию и проверим восстановление в изолированной среде.':state.mode?'Найдём контейнеры, настройки и тома. Повторная установка не требуется.':'Проверим систему, установим Docker и развернём выбранные сервисы.'}</div>`,
+ `<div class="grid usage">${field('IP-адрес',item.ip)}${field('Порт','22')}</div>${field('Логин','root')}${segments('auth',['Пароль','SSH-ключ'],'Вход по SSH')}${field(state.auth?'Ключ':'Пароль',state.auth?'Заглушка ключа':'••••••••••')}<div class="note">Перед входом сверяем отпечаток ключа хоста с консолью VPS. В макете все поля заблокированы.</div>`,
+ `<div>${kv('Действие',mode)}${kv('Сервер',item.name)}${kv('Адрес',item.ip)}${kv('SSH',state.auth?'Ключ':'Пароль')}</div><div class="note">${busy()?'Запуск заблокирован. Переключитесь в режим «Норма».':'Проверка пройдена. Отпечаток хоста совпадает. Мастер покажет результат на примере.'}</div>`,
+ `<div>${activity('Шаг 1','Проверка системы') }${activity('Шаг 2',state.mode===2?'Проверка копии без переключения':state.mode?'Обнаружены сервисы':'Установка сервисов') }${activity('Шаг 3','Проверка состояния')}</div><div class="note">Сценарий завершён в макете. Реальных изменений нет.</div>`
+ ];
+ return `<div class="grid"><section class="panel"><h2>Мастер настройки</h2>${steps(wizard,i===3?4:i)}</section>
+ <section class="panel"><small>Шаг ${i+1} из 4</small><h2>${wizard[i][0]}</h2><div class="form">${pages[i]}</div><div class="actions">${i>0&&i<3?btn('stage:'+(i-1),'Назад'):''}${btn(i===3?'go:home':'stage:'+(i+1),['Продолжить','Показать сводку','Смоделировать запуск','К обзору'][i],'primary',i===2&&busy())}</div></section></div>`
+}
+function show(title,html,action='',label=''){
+ $('dialog').innerHTML=`<h2 id="modalHeading">${title}</h2>${html}<div class="actions">${btn('close','Закрыть')}${action?btn(action,label,'primary',busy()):''}</div>`;
+ $('dialog').showModal()
+}
+const views={home:overview,add:setup,move:migration,wallet:prices,people:subs,data:backups};
+function render(){
+ const page=state.screen;
+ $('nav').innerHTML=screens.map(([key,name],i)=>`${i===0?'<div class="navTitle">Управление</div>':i===3?'<div class="navTitle">Сервисы</div>':''}<button data-action="go:${key}" ${page===key?'aria-current="page"':''}>${icon(key)}${name}</button>`).join('');
+ $('scenes').innerHTML=segments('scene',['Норма','Переезд','Нет связи'],'Демонстрационная ситуация');
+ const warning=stale()?'Связь прервана. Все показатели на 14:40 МСК устарели. Действия с серверами заблокированы.':moving()?'Идёт переезд. Изменение настроек и подписок временно заблокировано.':'';
+ $('main').innerHTML=`<div class="pageHead split wrap"><div><h1>${names[page]}</h1><p class="hint">12 мая · ${clock()} МСК · ${stale()?'Последний снимок в 14:40':moving()?'Идёт перенос данных':'Данные актуальны'}</p></div>${page==='home'?btn('go:add',icon('add')+'Подключить VPS','primary'):''}</div>
+ ${warning?`<div class="notice ${stale()?'wait':'info'}" role="status">${icon('info')}${warning}</div>`:''}<div class="stack">${views[page]()}</div>`
+}
+document.addEventListener('click',event=>{
+ const target=event.target.closest('button[data-action]');
+ if(!target||target.disabled)return;
+ const token=target.dataset.action, [cmd,val]=token.split(':'), i=Number(val);
+ if(cmd==='close')return $('dialog').close();
+ if(cmd==='host'){
+   const h=hosts[i];
+   return show(h.name,kv('Адрес',h.ip)+kv('Имя хоста',h.dns)+kv('Система','Ubuntu 24.04')+kv('Наблюдение',observed()+' МСК')+kv('Состояние',stale()?'Устарело':moving()&&i?'Перенос данных':'Сервисы доступны')+kv('Приём / передача',i?'43 / 18 Мбит/с':'1,8 / 0,7 Мбит/с'))
+ }
+ if(cmd==='archive')return show('Архив от 12 мая',kv('Создан',val.replace('.',':')+' МСК')+kv('Формат','tar.gz.age')+kv('Содержимое','База, настройки, ключи VPN')+'<p class="hint">Секреты и содержимое файлов скрыты.</p>');
+ if(cmd==='person')return show(clients[i][0],kv('Устройства',clients[i][1])+kv('Подписка до',i===1&&state.extra?'14 июня':clients[i][2])+'<p class="hint">Пример без списания средств и выдачи ключей.</p>',i===1&&!state.extra?'extend':'','Продлить на 30 дней');
+ if(cmd==='choose')return show('Изменить тариф в макете?',kv('Тариф',tariffs[i][1])+kv('За сутки',tariffs[i][2]+' €')+'<p class="hint">Изменится только выбор в этом окне.</p>','tariff:'+i,'Выбрать');
+ if(cmd==='start')return show('Показать переезд?','<div class="note">Откроется пример журнала. Серверы не заказываются.</div>','scene:1','Показать');
+ if(busy()&&(cmd==='tariff'||cmd==='extend'||cmd==='stage'&&i===3))return;
+ if($('dialog').open)$('dialog').close();
+ if(cmd==='go'){state.screen=val;state.stage=0;window.scrollTo(0,0)}
+ else if(cmd==='extend')state.extra=true;
+ else if(['role','mode','stage','scene','auth','tariff','filter'].includes(cmd))state[cmd]=i;
+ render();
+ const match=document.querySelector('[data-action="'+token+'"]');
+ if(match&&cmd!=='go')match.focus({preventScroll:true})
+});
+$('demo').innerHTML=icon('info')+'Демонстрационные данные';
+render();
+</script>
+</body>
+</html>
