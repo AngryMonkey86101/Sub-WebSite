@@ -1,0 +1,77 @@
+name: Desktop
+on:
+  push:
+    branches: [codex/desktop-app, main]
+    paths: ['desktop/**', '.github/workflows/desktop.yml']
+  pull_request:
+    paths: ['desktop/**', '.github/workflows/desktop.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Linux packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm fakeroot dpkg xvfb xauth libgtk-3-0t64 libnss3 libasound2t64 libgbm1
+      - run: npm ci --no-fund
+      - run: npm run version:proposal
+      - run: npm test
+      - run: npm run build
+      - name: Electron smoke test (Windows)
+        if: runner.os == 'Windows'
+        run: npm run smoke
+      - name: Electron smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm run smoke
+      - run: npm exec -- electron-forge make
+      - name: Verify Linux output
+        if: runner.os == 'Linux'
+        run: |
+          dpkg-deb --info out/make/deb/x64/*.deb
+          rpm -qip out/make/rpm/x64/*.rpm
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nomad-Windows-x64
+          path: desktop/out/make/**/*.exe
+          if-no-files-found: error
+          compression-level: 0
+      - name: Debian package
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nomad-Linux-deb-x64
+          path: desktop/out/make/**/*.deb
+          if-no-files-found: error
+          compression-level: 0
+      - name: RPM package
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nomad-Linux-rpm-x64
+          path: desktop/out/make/**/*.rpm
+          if-no-files-found: error
+          compression-level: 0
